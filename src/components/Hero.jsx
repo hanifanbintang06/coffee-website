@@ -58,28 +58,37 @@ const JAR2_Y = 0
 const JAR2_Z = 0
 
 const FRONT = new THREE.Vector3(0, 0.1, 1)
-const FIT_MARGIN = 1
-const FIT_MARGIN_MOBILE = 1.15 
-const CAMERA_LIFT = 0.6
+const UP = new THREE.Vector3(0, 1, 0) // sumbu putar untuk nengok kiri/kanan
 
 const CAM = {
   desktop: {
-    fitMargin: 1, // makin besar, isi scene makin kecil di layar
-    lift: 0.6, // titik bidik mode diam
-    forward: 0.4, // seberapa maju saat mode gerak (jarak dipotong 40%)
-    rise: 0.3, // seberapa dari atas saat mode gerak
-    targetLift: 0.35, // titik bidik mode gerak
-    damp: 3, // kecepatan transisi
+    fitMargin: 1,
+    lift: 0.6,
+    forward: 0.4,
+    rise: 0.3,
+    targetLift: 0.35,
+    duration: 1.4, // lama transisi mode (detik)
+    maxYaw: 8, // sudut nengok maksimal (derajat)
   },
   mobile: {
     fitMargin: 1.15,
     lift: 0.6,
-    forward: 0.7, // lebih maju dari desktop
+    forward: 0.6,
     rise: 0.3,
     targetLift: 0.4,
-    damp: 3,
+    duration: 1.4,
+    maxYaw: 14, // layar potret sempit, jadi lebih kecil
   },
 }
+
+const MOUSE_FULL_AT = 0.5 // 0.5 = mouse setengah jalan dari tengah ke tepi layar sudah rotasi maksimal (1 = baru maksimal di tepi)
+const SWIPE_RANGE = 0.6 // geser sejauh 60% lebar layar = rotasi maksimal
+const SWIPE_DIR = -1 // -1 = swipe ke kanan memutar kamera ke kiri (terasa seperti menyeret scene), 1 = kebalikannya
+const SWIPE_RETURN = false // true = kamera kembali ke tengah saat jari dilepas
+const YAW_DAMP = 5 // kehalusan rotasi (makin besar makin responsif)
+const YAW_DELAY_MS = 1000 // jeda setelah masuk mode gerak sebelum rotasi mouse/swipe aktif
+const DEBUG_CAM = false // true = cetak status ke console saat mouse digerakkan
+const easeInOut = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2)
 
 const WOOD = {
   light: '#F5C46E',
@@ -649,21 +658,36 @@ function Machine2Button3() {
 function CameraRig({ targetRef, mode }) {
   const camera = useThree((s) => s.camera)
   const size = useThree((s) => s.size)
+  const gl = useThree((s) => s.gl)
   const invalidate = useThree((s) => s.invalidate)
 
   const poses = useRef(null)
   const progress = useRef(0) // 0 = mode diam, 1 = mode gerak
-  const goal = useRef(0)
-  const damp = useRef(CAM.desktop.damp)
+  const anim = useRef(null) // tween yang sedang berjalan
+  const duration = useRef(CAM.desktop.duration)
+  const modeRef = useRef(mode)
+
+  const inputN = useRef(0)
+  const lastN = useRef(0)
+  const yawReady = useRef(false)
+  const yaw = useRef(0)
+  const maxYaw = useRef(THREE.MathUtils.degToRad(CAM.desktop.maxYaw))
+
   const tmpTarget = useMemo(() => new THREE.Vector3(), [])
 
-  const applyPose = (t) => {
+  const applyPose = () => {
     const p = poses.current
     if (!p) return
-    const e = t * t * (3 - 2 * t)
+    const e = progress.current // sudah di-ease di tween
     camera.position.lerpVectors(p.idle.pos, p.play.pos, e)
     tmpTarget.lerpVectors(p.idle.target, p.play.target, e)
     camera.lookAt(tmpTarget)
+
+    // nengok: kamera tidak pindah, hanya arah pandang yang berputar
+    const angle = yaw.current * maxYaw.current * e
+    if (Number.isFinite(angle) && angle !== 0) {
+      camera.rotateOnWorldAxis(UP, -angle)
+    }
   }
 
   useEffect(() => {
@@ -679,8 +703,9 @@ function CameraRig({ targetRef, mode }) {
 
     const fov = THREE.MathUtils.degToRad(camera.fov)
     const aspect = size.width / size.height
-    const cfg = aspect < 1 ? CAM.mobile : CAM.desktop // pilih set pengaturan
-    damp.current = cfg.damp
+    const cfg = aspect < 1 ? CAM.mobile : CAM.desktop
+    duration.current = cfg.duration ?? 1.4
+    maxYaw.current = THREE.MathUtils.degToRad(cfg.maxYaw ?? 6)
 
     const alongZ = Math.abs(FRONT.z) > 0.5
     const width = alongZ ? s.x : s.z
@@ -690,12 +715,10 @@ function CameraRig({ targetRef, mode }) {
     const distForWidth = width / 2 / (Math.tan(fov / 2) * aspect)
     const dist = Math.max(distForHeight, distForWidth) * cfg.fitMargin + depth / 2
 
-    // pose mode diam
     const idleDir = FRONT.clone().normalize()
     const idleTarget = new THREE.Vector3(center.x, center.y + s.y * cfg.lift, center.z)
     const idlePos = idleTarget.clone().addScaledVector(idleDir, dist)
 
-    // pose mode gerak
     const playDir = new THREE.Vector3(FRONT.x, FRONT.y + cfg.rise, FRONT.z).normalize()
     const playTarget = new THREE.Vector3(center.x, center.y + s.y * cfg.targetLift, center.z)
     const playPos = playTarget.clone().addScaledVector(playDir, dist * (1 - cfg.forward))
@@ -709,32 +732,123 @@ function CameraRig({ targetRef, mode }) {
     camera.far = dist * 1000
     camera.updateProjectionMatrix()
 
-    applyPose(progress.current)
+    applyPose()
     invalidate()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [camera, size, targetRef, invalidate])
 
+  // ganti mode: mulai tween dari posisi kamera saat ini, rotasi aktif setelah jeda
   useEffect(() => {
-    goal.current = mode === 'move' ? 1 : 0
+    modeRef.current = mode
+    const to = mode === 'move' ? 1 : 0
+
+    if (progress.current !== to) {
+      anim.current = {
+        from: progress.current,
+        to,
+        start: performance.now(),
+        ms: duration.current * 1000,
+      }
+    }
+    if (DEBUG_CAM) console.log('[cam] mode ->', mode, 'progress', progress.current.toFixed(2))
+
+    yawReady.current = false
+    inputN.current = 0
+
+    let timer
+    if (mode === 'move') {
+      timer = setTimeout(() => {
+        yawReady.current = true
+        inputN.current = lastN.current
+        invalidate()
+      }, YAW_DELAY_MS)
+    }
+
     invalidate()
+    return () => clearTimeout(timer)
   }, [mode, invalidate])
+
+  useEffect(() => {
+    const el = gl.domElement
+    const clampN = (v) => THREE.MathUtils.clamp(v, -1, 1)
+
+    const onMouseMove = (e) => {
+      if (e.pointerType !== 'mouse') return
+      const n = clampN(((e.clientX / window.innerWidth) * 2 - 1) / MOUSE_FULL_AT)
+      lastN.current = n
+      if (DEBUG_CAM) console.log('[cam] mouse', modeRef.current, yawReady.current, n.toFixed(2))
+      if (modeRef.current !== 'move' || !yawReady.current) return
+      inputN.current = n
+      invalidate()
+    }
+
+    let drag = null
+    const onDown = (e) => {
+      if (e.pointerType === 'mouse') return
+      if (modeRef.current !== 'move' || !yawReady.current) return
+      drag = { id: e.pointerId, x: e.clientX, n: inputN.current }
+    }
+    const onMove = (e) => {
+      if (!drag || e.pointerId !== drag.id) return
+      const dx = e.clientX - drag.x
+      inputN.current = clampN(drag.n + (SWIPE_DIR * dx) / (window.innerWidth * SWIPE_RANGE))
+      invalidate()
+    }
+    const onUp = (e) => {
+      if (!drag || e.pointerId !== drag.id) return
+      drag = null
+      if (SWIPE_RETURN) {
+        inputN.current = 0
+        invalidate()
+      }
+    }
+
+    window.addEventListener('pointermove', onMouseMove)
+    el.addEventListener('pointerdown', onDown)
+    el.addEventListener('pointermove', onMove)
+    el.addEventListener('pointerup', onUp)
+    el.addEventListener('pointercancel', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMouseMove)
+      el.removeEventListener('pointerdown', onDown)
+      el.removeEventListener('pointermove', onMove)
+      el.removeEventListener('pointerup', onUp)
+      el.removeEventListener('pointercancel', onUp)
+    }
+  }, [gl, invalidate])
 
   useFrame((_, delta) => {
     if (!poses.current) return
+    const dt = Math.min(delta, 0.05)
+    let moving = false
 
-    const diff = goal.current - progress.current
-    if (Math.abs(diff) < 0.0005) {
-      if (diff !== 0) {
-        progress.current = goal.current
-        applyPose(progress.current)
+    // tween perpindahan mode (berbasis waktu, bukan delta)
+    const a = anim.current
+    if (a) {
+      const k = Math.min(1, (performance.now() - a.start) / a.ms)
+      progress.current = a.from + (a.to - a.from) * easeInOut(k)
+      moving = true
+      if (k >= 1) {
+        progress.current = a.to
+        anim.current = null
+        if (DEBUG_CAM) console.log('[cam] selesai', progress.current)
       }
-      return
     }
 
-    const dt = Math.min(delta, 0.05)
-    progress.current = THREE.MathUtils.damp(progress.current, goal.current, damp.current, dt)
-    applyPose(progress.current)
-    invalidate()
+    // rotasi nengok
+    const yd = inputN.current - yaw.current
+    if (Math.abs(yd) > 0.0005) {
+      yaw.current = THREE.MathUtils.damp(yaw.current, inputN.current, YAW_DAMP, dt)
+      moving = true
+    } else if (yd !== 0) {
+      yaw.current = inputN.current
+      moving = true
+    }
+
+    if (moving) {
+      applyPose()
+      invalidate()
+    }
   })
 
   return null
