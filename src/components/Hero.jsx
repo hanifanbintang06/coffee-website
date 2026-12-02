@@ -74,10 +74,10 @@ const CAM = {
     fitMargin: 1.15,
     lift: 0.6,
     forward: 0.6,
-    rise: 0.3,
+    rise: 0.4,
     targetLift: 0.4,
     duration: 1.4,
-    maxYaw: 14, // layar potret sempit, jadi lebih kecil
+    maxYaw: 14, 
   },
 }
 
