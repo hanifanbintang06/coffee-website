@@ -98,7 +98,7 @@ const PICK = {
   toward: 0.8, // PC: seberapa maju ke arah kamera (x ukuran benda)
   mobileDist: 0.45, // jarak dari kamera (makin kecil = makin dekat dan makin besar di layar)
   mobileRight: 0.12, // geser ke kanan, sedikit saja
-  mobileDown: 0.3, // geser ke bawah, sedikit saja
+  mobileDown: 0.25, // geser ke bawah, sedikit saja tadi 1
   damp: 12, // kehalusan gerak (makin besar makin cepat menempel)
   margin: 0.02, // jarak aman dari tepi meja
   tapMove: 10, // px, geser lebih dari ini dianggap swipe, bukan tap
