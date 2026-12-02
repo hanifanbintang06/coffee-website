@@ -940,7 +940,7 @@ export default function Hero() {
           dpr={[1, 1.5]}
           camera={{ position: [0, 2, 6], fov: 45 }}
           gl={{
-            antialias: !LOW_END,
+            antialias: true,
             powerPreference: 'high-performance',
             toneMapping: THREE.ACESFilmicToneMapping,
             toneMappingExposure: 0.6,
