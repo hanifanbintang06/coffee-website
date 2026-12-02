@@ -115,26 +115,13 @@ function createWoodMaterial() {
   return material
 }
 
-function useShadows(scene, { cast = true, receive = true } = {}) {
-  useEffect(() => {
-    scene.traverse((obj) => {
-      if (obj.isMesh) {
-        obj.castShadow = cast
-        obj.receiveShadow = receive
-      }
-    })
-  }, [scene, cast, receive])
-}
-
 function Model() {
   const { scene } = useGLTF(MODEL_URL)
-  useShadows(scene)
   return <primitive object={scene} />
 }
 
 function Background() {
   const { scene } = useGLTF(BG_URL)
-  useShadows(scene)
   return <primitive object={scene} />
 }
 
@@ -216,13 +203,11 @@ function Table() {
     }
   }, [woodMaterial])
 
-  useShadows(scene)
   return <primitive object={scene} />
 }
 
 function Machine() {
   const { scene } = useGLTF(MACHINE_URL)
-  useShadows(scene)
   return <primitive object={scene} />
 }
 
