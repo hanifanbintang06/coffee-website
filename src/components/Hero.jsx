@@ -164,15 +164,29 @@ float woodFactor(vec3 pos) {
 }
 `
 
+const LOW_END =
+  typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches
+
 function createGlassMaterial() {
+  if (LOW_END) {
+    return new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      metalness: 0,
+      roughness: 0.05,
+      transparent: true,
+      opacity: 0.25, // makin kecil = makin bening
+      depthWrite: false,
+      envMapIntensity: 1,
+    })
+  }
   return new THREE.MeshPhysicalMaterial({
     color: '#ffffff',
     metalness: 0,
-    roughness: 0.04, // makin kecil makin bening
-    transmission: 1, // tembus pandang
-    thickness: 0.02, // tebal dinding kaca (satuan scene)
+    roughness: 0.04,
+    transmission: 1,
+    thickness: 0.02,
     ior: 1.45,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide,
     envMapIntensity: 1,
   })
 }
@@ -926,7 +940,7 @@ export default function Hero() {
           dpr={[1, 1.5]}
           camera={{ position: [0, 2, 6], fov: 45 }}
           gl={{
-            antialias: true,
+            antialias: !LOW_END,
             powerPreference: 'high-performance',
             toneMapping: THREE.ACESFilmicToneMapping,
             toneMappingExposure: 0.6,
