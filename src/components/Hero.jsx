@@ -62,7 +62,7 @@ const JAR2_Z = 0
 
 const FRONT = new THREE.Vector3(0, 0.1, 1)
 const FIT_MARGIN = 1
-const FIT_MARGIN_MOBILE = 1.1 
+const FIT_MARGIN_MOBILE = 1.15 
 const CAMERA_LIFT = 0.6
 
 const WOOD = {
