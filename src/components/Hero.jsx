@@ -56,6 +56,16 @@ const WOOD = {
   octaves: 2,
   contrast: 1.4,
   bias: -0.06,
+  grainScale: 1,
+}
+
+const WOOD_MINI = {
+  ...WOOD,
+  light: '#B07A38',
+  dark: '#3A2209',
+  contrast: 1.5,
+  bias: -0.04,
+  grainScale: 0.3,
 }
 
 const WOOD_FRAGMENT_HEADER = `
@@ -111,17 +121,47 @@ float woodFactor(vec3 pos) {
 }
 `
 
-function createWoodMaterial() {
+function createGlassMaterial() {
+  return new THREE.MeshPhysicalMaterial({
+    color: '#ffffff',
+    metalness: 0,
+    roughness: 0.04, // makin kecil makin bening
+    transmission: 1, // tembus pandang
+    thickness: 0.02, // tebal dinding kaca (satuan scene)
+    ior: 1.45,
+    side: THREE.DoubleSide,
+    envMapIntensity: 1,
+  })
+}
+
+const ALL_MESHES = () => true
+
+function useGlass(scene, filter = ALL_MESHES) {
+  const glass = useMemo(() => createGlassMaterial(), [])
+  const invalidate = useThree((s) => s.invalidate)
+
+  useEffect(() => {
+    scene.traverse((o) => {
+      if (o.isMesh && filter(o)) o.material = glass
+    })
+    invalidate()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scene, glass, invalidate])
+
+  useEffect(() => () => glass.dispose(), [glass])
+}
+
+function createWoodMaterial(cfg = WOOD) {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.5, metalness: 0 })
   const uniforms = {
-    uWoodLight: { value: new THREE.Color(WOOD.light) },
-    uWoodDark: { value: new THREE.Color(WOOD.dark) },
-    uWoodFreq: { value: new THREE.Vector3(WOOD.along, WOOD.across, WOOD.across) },
+    uWoodLight: { value: new THREE.Color(cfg.light) },
+    uWoodDark: { value: new THREE.Color(cfg.dark) },
+    uWoodFreq: { value: new THREE.Vector3(cfg.along, cfg.across, cfg.across) },
     uWoodOrigin: { value: new THREE.Vector3() },
     uWoodUnit: { value: 1 },
-    uWoodGain: { value: WOOD.gain },
-    uWoodContrast: { value: WOOD.contrast },
-    uWoodBias: { value: WOOD.bias },
+    uWoodGain: { value: cfg.gain },
+    uWoodContrast: { value: cfg.contrast },
+    uWoodBias: { value: cfg.bias },
   }
   material.userData.wood = uniforms
   material.customProgramCacheKey = () => 'wood-noise-v3'
@@ -147,6 +187,46 @@ function createWoodMaterial() {
   return material
 }
 
+function fitWood(material, meshes, cfg = WOOD) {
+  const box = new THREE.Box3()
+  meshes.forEach((m) => box.expandByObject(m))
+  const size = box.getSize(new THREE.Vector3())
+  const longIsX = size.x >= size.z
+
+  const u = material.userData.wood
+  u.uWoodOrigin.value.copy(box.min)
+  u.uWoodUnit.value = Math.max(size.x, size.z)
+  u.uWoodFreq.value
+    .set(
+      longIsX ? cfg.along : cfg.across,
+      cfg.across,
+      longIsX ? cfg.across : cfg.along
+    )
+    .multiplyScalar(cfg.grainScale)
+}
+
+function useWood(scene, cfg = WOOD_MINI) {
+  const material = useMemo(() => createWoodMaterial(cfg), [cfg])
+  const invalidate = useThree((s) => s.invalidate)
+
+  useEffect(() => {
+    scene.updateWorldMatrix(true, true)
+
+    const meshes = []
+    scene.traverse((o) => {
+      if (o.isMesh) meshes.push(o)
+    })
+
+    meshes.forEach((m) => {
+      m.material = material
+    })
+    fitWood(material, meshes, cfg)
+    invalidate()
+  }, [scene, material, cfg, invalidate])
+
+  useEffect(() => () => material.dispose(), [material])
+}
+
 function Model() {
   const { scene } = useGLTF(MODEL_URL)
   return <primitive object={scene} />
@@ -159,8 +239,8 @@ function Background() {
 
 function Table() {
   const { scene } = useGLTF(TABLE_URL)
-  const woodMaterial = useMemo(() => createWoodMaterial(), [])
-  const invalidate = useThree((s) => s.invalidate)   // BARU
+  const woodMaterial = useMemo(() => createWoodMaterial(WOOD), [])
+  const invalidate = useThree((s) => s.invalidate)
 
   useEffect(() => {
     scene.updateWorldMatrix(true, true)
@@ -196,19 +276,7 @@ function Table() {
     targets.forEach((m) => {
       m.material = woodMaterial
     })
-
-    const box = new THREE.Box3()
-      targets.forEach((m) => box.expandByObject(m))
-      const boxSize = box.getSize(new THREE.Vector3())
-      const longIsX = boxSize.x >= boxSize.z
-      const wood = woodMaterial.userData.wood
-      wood.uWoodOrigin.value.copy(box.min)
-      wood.uWoodUnit.value = Math.max(boxSize.x, boxSize.z)
-      wood.uWoodFreq.value.set(
-        longIsX ? WOOD.along : WOOD.across,
-        WOOD.across,
-        longIsX ? WOOD.across : WOOD.along
-      )
+    fitWood(woodMaterial, targets, WOOD)
 
     if (DEBUG_TABLE) {
       console.table(
@@ -228,7 +296,36 @@ function Table() {
         `[Table] kayu dipasang ke: ${targets.map((t) => t.name).join(', ')} (cara: ${cara})`
       )
     }
-    invalidate()                                   
+    invalidate()
+  }, [scene, woodMaterial, invalidate])
+
+  useEffect(() => {
+    return () => {
+      woodMaterial.dispose()
+    }
+  }, [woodMaterial])
+
+  return <primitive object={scene} />
+}
+
+function MiniTable() {
+  const { scene } = useGLTF(MINITABLE_URL)
+  const woodMaterial = useMemo(() => createWoodMaterial(WOOD_MINI), [])
+  const invalidate = useThree((s) => s.invalidate)
+
+  useEffect(() => {
+    scene.updateWorldMatrix(true, true)
+
+    const meshes = []
+    scene.traverse((obj) => {
+      if (obj.isMesh) meshes.push(obj)
+    })
+
+    meshes.forEach((m) => {
+      m.material = woodMaterial
+    })
+    fitWood(woodMaterial, meshes, WOOD_MINI)
+    invalidate()
   }, [scene, woodMaterial, invalidate])
 
   useEffect(() => {
@@ -287,6 +384,7 @@ function Filter() {
 
 function Jar() {
   const { scene } = useGLTF(JAR_URL)
+  useGlass(scene)
   return <primitive object={scene} />
 }
 
@@ -297,11 +395,13 @@ function Lid() {
 
 function Vacum() {
   const { scene } = useGLTF(VACUM_URL)
+  useWood(scene) // otomatis WOOD_MINI
   return <primitive object={scene} />
 }
 
 function JarButton() {
   const { scene } = useGLTF(JAR_BUTTON_URL)
+  useWood(scene)
   return <primitive object={scene} />
 }
 
@@ -345,18 +445,25 @@ function MilkLid2() {
   return <primitive object={scene} />
 }
 
-function MiniTable() {
-  const { scene } = useGLTF(MINITABLE_URL)
-  return <primitive object={scene} />
-}
-
 function Machine2() {
   const { scene } = useGLTF(MACHINE2_URL)
   return <primitive object={scene} />
 }
 
+const FUNNEL_GLASS = (o) => {
+  const m = Array.isArray(o.material) ? o.material[0] : o.material
+  if (!m) return false
+
+  const terang = m.color
+    ? m.color.r * 0.2126 + m.color.g * 0.7152 + m.color.b * 0.0722 > 0.2
+    : false
+
+  return !!(m.transparent || m.opacity < 1 || m.alphaTest > 0 || terang)
+}
+
 function Machine2Funnel() {
   const { scene } = useGLTF(MACHINE2_FUNNEL_URL)
+  useGlass(scene, FUNNEL_GLASS)
   return <primitive object={scene} />
 }
 
@@ -383,7 +490,7 @@ function Machine2Button3() {
 function CameraRig({ targetRef }) {
   const camera = useThree((s) => s.camera)
   const size = useThree((s) => s.size)
-  const invalidate = useThree((s) => s.invalidate)   // BARU
+  const invalidate = useThree((s) => s.invalidate)
 
   useEffect(() => {
     const group = targetRef.current
@@ -454,11 +561,6 @@ useGLTF.preload(MACHINE_BUTTON2_URL)
 useGLTF.preload(MACHINE_BUTTON3_URL)
 
 useGLTF.preload(MACHINE2_URL)
-useGLTF.preload(MACHINE2_FUNNEL_URL)
-useGLTF.preload(MACHINE2_LID_URL)
-useGLTF.preload(MACHINE2_BUTTON1_URL)
-useGLTF.preload(MACHINE2_BUTTON2_URL)
-useGLTF.preload(MACHINE2_BUTTON3_URL)
 
 export default function Hero() {
   const focusRef = useRef(null)
