@@ -35,6 +35,7 @@ const MACHINE_BUTTON3_URL = `${import.meta.env.BASE_URL}models/mesin/button3-v1.
 
 const MACHINE2_URL = `${import.meta.env.BASE_URL}models/mesin2/mesin-v1 (1).glb`
 const MACHINE2_FUNNEL_URL = `${import.meta.env.BASE_URL}models/mesin2/corong-v1.glb`
+const MACHINE2_FUNNEL2_URL = `${import.meta.env.BASE_URL}models/mesin2/corong2-v1.glb`
 const MACHINE2_LID_URL = `${import.meta.env.BASE_URL}models/mesin2/tutup-v1 (1).glb`
 const MACHINE2_BUTTON1_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm1-v1.glb`
 const MACHINE2_BUTTON2_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm2-v1.glb`
@@ -134,6 +135,7 @@ function createGlassMaterial() {
   })
 }
 
+// Pasang material kaca ke mesh di sebuah scene (semua mesh, atau yang lolos filter)
 const ALL_MESHES = () => true
 
 function useGlass(scene, filter = ALL_MESHES) {
@@ -450,20 +452,14 @@ function Machine2() {
   return <primitive object={scene} />
 }
 
-const FUNNEL_GLASS = (o) => {
-  const m = Array.isArray(o.material) ? o.material[0] : o.material
-  if (!m) return false
-
-  const terang = m.color
-    ? m.color.r * 0.2126 + m.color.g * 0.7152 + m.color.b * 0.0722 > 0.2
-    : false
-
-  return !!(m.transparent || m.opacity < 1 || m.alphaTest > 0 || terang)
-}
-
 function Machine2Funnel() {
   const { scene } = useGLTF(MACHINE2_FUNNEL_URL)
-  useGlass(scene, FUNNEL_GLASS)
+  useGlass(scene)
+  return <primitive object={scene} />
+}
+
+function Machine2Funnel2() {
+  const { scene } = useGLTF(MACHINE2_FUNNEL2_URL)
   return <primitive object={scene} />
 }
 
@@ -561,6 +557,12 @@ useGLTF.preload(MACHINE_BUTTON2_URL)
 useGLTF.preload(MACHINE_BUTTON3_URL)
 
 useGLTF.preload(MACHINE2_URL)
+useGLTF.preload(MACHINE2_FUNNEL_URL)
+useGLTF.preload(MACHINE2_FUNNEL2_URL)
+useGLTF.preload(MACHINE2_LID_URL)
+useGLTF.preload(MACHINE2_BUTTON1_URL)
+useGLTF.preload(MACHINE2_BUTTON2_URL)
+useGLTF.preload(MACHINE2_BUTTON3_URL)
 
 export default function Hero() {
   const focusRef = useRef(null)
@@ -617,6 +619,7 @@ export default function Hero() {
 
               <Machine2 />
               <Machine2Funnel />
+              <Machine2Funnel2 />
               <Machine2Lid />
               <Machine2Button1 />
               <Machine2Button2 />
