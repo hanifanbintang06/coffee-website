@@ -401,8 +401,11 @@ function useFilterDots(scene, opts) {
 
 const PORTA_OPTS = { plane: 'xz', count: PORTA_DOT_COUNT, threshold: PORTA_THRESHOLD }
 
-function Pickable({ url, mode, resetKey }) {
+const EMPTY_SCENE = new THREE.Group()
+
+function Pickable({ url, mode, resetKey, dots, dotsOpts }) {
   const { scene } = useGLTF(url)
+  useFilterDots(dots ? scene : EMPTY_SCENE, dotsOpts)
   const group = useRef(null)
   const camera = useThree((s) => s.camera)
   const gl = useThree((s) => s.gl)
@@ -459,7 +462,8 @@ function Pickable({ url, mode, resetKey }) {
       x = THREE.MathUtils.clamp(x, TABLE_BOX.min.x + hx, TABLE_BOX.max.x - hx)
       z = THREE.MathUtils.clamp(z, TABLE_BOX.min.z + hz, TABLE_BOX.max.z - hz)
     }
-    goal.current.set(x - i.center.x, 0, z - i.center.z)
+    const topY = TABLE_BOX.isEmpty() ? i.restY : TABLE_BOX.max.y
+    goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
     dropAt.current = performance.now()
     held.current = false
     invalidate()
@@ -504,7 +508,7 @@ function Pickable({ url, mode, resetKey }) {
       setPointer(e.clientX, e.clientY)
       const i = info.current
       if (!i) return
-      const p = hitPlane(i.restY)
+      const p = hitPlane(TABLE_BOX.isEmpty() ? i.restY : TABLE_BOX.max.y)
       if (!p) return
       dropTo(p.x, p.z)
     }
@@ -605,14 +609,36 @@ function Pickable({ url, mode, resetKey }) {
   )
 }
 
+function Mug(props) {
+  return <Pickable url={MUG_URL} {...props} />
+}
+
 function Mug2(props) {
   return <Pickable url={MUG2_URL} {...props} />
 }
 
-function Model() {
-  const { scene } = useGLTF(MODEL_URL)
-  useFilterDots(scene, PORTA_OPTS)
-  return <primitive object={scene} />
+function Scales(props) {
+  return <Pickable url={SCALES_URL} {...props} />
+}
+
+function Distribution(props) {
+  return <Pickable url={DISTRIBUTION_URL} {...props} />
+}
+
+function Filter(props) {
+  return <Pickable url={FILTER_URL} dots {...props} />
+}
+
+function Weiss(props) {
+  return <Pickable url={WEISS_URL} {...props} />
+}
+
+function MilkCup(props) {
+  return <Pickable url={MILKCUP_URL} {...props} />
+}
+
+function Model(props) {
+  return <Pickable url={MODEL_URL} dots dotsOpts={PORTA_OPTS} {...props} />
 }
 
 function Background() {
@@ -747,22 +773,6 @@ function MachineButton3() {
   return <primitive object={scene} />
 }
 
-function Mug() {
-  const { scene } = useGLTF(MUG_URL)
-  return <primitive object={scene} />
-}
-
-function Scales() {
-  const { scene } = useGLTF(SCALES_URL)
-  return <primitive object={scene} />
-}
-
-function Filter() {
-  const { scene } = useGLTF(FILTER_URL)
-  useFilterDots(scene)
-  return <primitive object={scene} />
-}
-
 function Jar() {
   const { scene } = useGLTF(JAR_URL)
   useGlass(scene)
@@ -815,21 +825,6 @@ function JarSet() {
       <primitive object={button} />
     </group>
   )
-}
-
-function Weiss() {
-  const { scene } = useGLTF(WEISS_URL)
-  return <primitive object={scene} />
-}
-
-function MilkCup() {
-  const { scene } = useGLTF(MILKCUP_URL)
-  return <primitive object={scene} />
-}
-
-function Distribution() {
-  const { scene } = useGLTF(DISTRIBUTION_URL)
-  return <primitive object={scene} />
 }
 
 function Tamp1() {
@@ -1179,14 +1174,15 @@ export default function Hero() {
             <Background />
             <group ref={focusRef}>
               <Table />
-              <Model />
-              <Mug />
+              <Model mode={mode} resetKey={resetKey} />
+              <Mug mode={mode} resetKey={resetKey} />
               <Mug2 mode={mode} resetKey={resetKey} />
-              <Scales />
-              <Filter />
-              <MilkCup />
-              <Distribution />
+              <Scales mode={mode} resetKey={resetKey} />
+              <Filter mode={mode} resetKey={resetKey} />
+              <MilkCup mode={mode} resetKey={resetKey} />
+              <Distribution mode={mode} resetKey={resetKey} />
               <MiniTable />
+              <Weiss mode={mode} resetKey={resetKey} />
 
               <Milk />
               <MilkLid1 />
@@ -1200,7 +1196,6 @@ export default function Hero() {
               <Vacum />
               <JarButton />
               <JarSet />
-              <Weiss />
 
               <Machine />
               <MachinePipe />
