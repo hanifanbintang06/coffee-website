@@ -12,8 +12,8 @@ const DEBUG_TABLE = true
 const WOOD_MESH_NAME = ''
 
 const FRONT = new THREE.Vector3(0, 0.1, 1)
-const FIT_MARGIN = 1.2
-const CAMERA_LIFT = 0.6
+const FIT_MARGIN = 1
+const CAMERA_LIFT = 0.65
 
 const WOOD = {
   light: '#F5C46E',
