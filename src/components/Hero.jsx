@@ -62,6 +62,7 @@ const JAR2_Z = 0
 
 const FRONT = new THREE.Vector3(0, 0.1, 1)
 const FIT_MARGIN = 1
+const FIT_MARGIN_MOBILE = 1.1 
 const CAMERA_LIFT = 0.6
 
 const WOOD = {
@@ -659,7 +660,8 @@ function CameraRig({ targetRef }) {
 
     const distForHeight = s.y / 2 / Math.tan(fov / 2)
     const distForWidth = width / 2 / (Math.tan(fov / 2) * aspect)
-    const dist = Math.max(distForHeight, distForWidth) * FIT_MARGIN + depth / 2
+    const margin = aspect < 1 ? FIT_MARGIN_MOBILE : FIT_MARGIN
+    const dist = Math.max(distForHeight, distForWidth) * margin + depth / 2
 
     const dir = FRONT.clone().normalize()
     camera.position.copy(target).addScaledVector(dir, dist)
