@@ -72,7 +72,7 @@ const CAM = {
   },
   mobile: {
     fitMargin: 1.15,
-    lift: 0.6,
+    lift: 0.5,
     forward: 0.6,
     rise: 0.3,
     targetLift: 0.4,
