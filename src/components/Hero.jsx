@@ -74,7 +74,7 @@ const CAM = {
   mobile: {
     fitMargin: 1.15,
     lift: 0.6,
-    forward: 0.8, // lebih maju dari desktop
+    forward: 0.7, // lebih maju dari desktop
     rise: 0.3,
     targetLift: 0.4,
     damp: 3,
