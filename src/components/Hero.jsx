@@ -77,7 +77,7 @@ const CAM = {
     rise: 0.3,
     targetLift: 0.4,
     duration: 1.4,
-    maxYaw: 14, 
+    maxYaw: 10, 
   },
 }
 
@@ -403,9 +403,14 @@ const PORTA_OPTS = { plane: 'xz', count: PORTA_DOT_COUNT, threshold: PORTA_THRES
 
 const EMPTY_SCENE = new THREE.Group()
 
-function Pickable({ url, mode, resetKey, dots, dotsOpts }) {
+function Pickable({ url, dots, dotsOpts, ...rest }) {
   const { scene } = useGLTF(url)
   useFilterDots(dots ? scene : EMPTY_SCENE, dotsOpts)
+  const scenes = useMemo(() => [scene], [scene])
+  return <PickableCore scenes={scenes} {...rest} />
+}
+
+function PickableCore({ scenes, mode, resetKey }) {
   const group = useRef(null)
   const camera = useThree((s) => s.camera)
   const gl = useThree((s) => s.gl)
@@ -436,14 +441,17 @@ function Pickable({ url, mode, resetKey, dots, dotsOpts }) {
   )
 
   useEffect(() => {
-    scene.updateWorldMatrix(true, true)
-    const box = new THREE.Box3().setFromObject(scene)
+    const box = new THREE.Box3()
+    scenes.forEach((s) => {
+      s.updateWorldMatrix(true, true)
+      box.expandByObject(s)
+    })
     info.current = {
       center: box.getCenter(new THREE.Vector3()),
       size: box.getSize(new THREE.Vector3()),
       restY: box.min.y,
     }
-  }, [scene])
+  }, [scenes])
 
   // titik kursor/tap pada bidang datar setinggi y
   const hitPlane = (y) => {
@@ -581,30 +589,32 @@ function Pickable({ url, mode, resetKey, dots, dotsOpts }) {
     }
   })
 
-  return (
-    <group ref={group}>
-      <primitive
-        object={scene}
-        onPointerOver={() => {
-          if (mode === 'move' && !held.current) document.body.style.cursor = 'pointer'
-        }}
-        onPointerOut={() => {
-          document.body.style.cursor = ''
-        }}
-        onClick={(e) => {
-          if (performance.now() - dropAt.current < 300) return
-          if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
-          e.stopPropagation()
-          pointer.current.copy(e.pointer)
-          held.current = true
-          if (info.current) {
-            holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
-          }
-          pickedAt.current = performance.now()
-          document.body.style.cursor = ''
-          invalidate()
-        }}
-      />
+    return (
+    <group
+      ref={group}
+      onPointerOver={() => {
+        if (mode === 'move' && !held.current) document.body.style.cursor = 'pointer'
+      }}
+      onPointerOut={() => {
+        document.body.style.cursor = ''
+      }}
+      onClick={(e) => {
+        if (performance.now() - dropAt.current < 300) return
+        if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
+        e.stopPropagation()
+        pointer.current.copy(e.pointer)
+        held.current = true
+        if (info.current) {
+          holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
+        }
+        pickedAt.current = performance.now()
+        document.body.style.cursor = ''
+        invalidate()
+      }}
+    >
+      {scenes.map((s) => (
+        <primitive key={s.uuid} object={s} />
+      ))}
     </group>
   )
 }
@@ -639,6 +649,50 @@ function MilkCup(props) {
 
 function Model(props) {
   return <Pickable url={MODEL_URL} dots dotsOpts={PORTA_OPTS} {...props} />
+}
+
+function JarPickable(props) {
+  const jar = useGLTF(JAR_URL).scene
+  const lid = useGLTF(LID_URL).scene
+  const vacum = useGLTF(VACUM_URL).scene
+  const button = useGLTF(JAR_BUTTON_URL).scene
+
+  useGlass(jar)
+  useWood(vacum)
+  useWood(button)
+
+  const scenes = useMemo(() => [jar, lid, vacum, button], [jar, lid, vacum, button])
+  return <PickableCore scenes={scenes} {...props} />
+}
+
+function useClonedScene(url) {
+  const { scene } = useGLTF(url)
+  return useMemo(() => scene.clone(true), [scene])
+}
+
+function JarSet(props) {
+  const jar = useClonedScene(JAR_URL)
+  const lid = useClonedScene(LID_URL)
+  const vacum = useClonedScene(VACUM_URL)
+  const button = useClonedScene(JAR_BUTTON_URL)
+
+  useGlass(jar)
+  useWood(vacum)
+  useWood(button)
+
+  // geser sebesar lebar toples, jadi tidak perlu menebak satuan scene
+  const offsetX = useMemo(() => {
+    const box = new THREE.Box3().setFromObject(jar)
+    return -(box.max.x - box.min.x) * JAR2_GAP
+  }, [jar])
+
+  const scenes = useMemo(() => [jar, lid, vacum, button], [jar, lid, vacum, button])
+
+  return (
+    <group position={[offsetX, JAR2_Y, JAR2_Z]}>
+      <PickableCore scenes={scenes} {...props} />
+    </group>
+  )
 }
 
 function Background() {
@@ -771,60 +825,6 @@ function MachineButton2() {
 function MachineButton3() {
   const { scene } = useGLTF(MACHINE_BUTTON3_URL)
   return <primitive object={scene} />
-}
-
-function Jar() {
-  const { scene } = useGLTF(JAR_URL)
-  useGlass(scene)
-  return <primitive object={scene} />
-}
-
-function Lid() {
-  const { scene } = useGLTF(LID_URL)
-  return <primitive object={scene} />
-}
-
-function Vacum() {
-  const { scene } = useGLTF(VACUM_URL)
-  useWood(scene) // otomatis WOOD_MINI
-  return <primitive object={scene} />
-}
-
-function JarButton() {
-  const { scene } = useGLTF(JAR_BUTTON_URL)
-  useWood(scene)
-  return <primitive object={scene} />
-}
-
-function useClonedScene(url) {
-  const { scene } = useGLTF(url)
-  return useMemo(() => scene.clone(true), [scene])
-}
-
-function JarSet() {
-  const jar = useClonedScene(JAR_URL)
-  const lid = useClonedScene(LID_URL)
-  const vacum = useClonedScene(VACUM_URL)
-  const button = useClonedScene(JAR_BUTTON_URL)
-
-  useGlass(jar)
-  useWood(vacum)
-  useWood(button)
-
-  // geser sebesar lebar toples, jadi tidak perlu menebak satuan scene
-  const offsetX = useMemo(() => {
-    const box = new THREE.Box3().setFromObject(jar)
-    return -(box.max.x - box.min.x) * JAR2_GAP
-  }, [jar])
-
-  return (
-    <group position={[offsetX, JAR2_Y, JAR2_Z]}>
-      <primitive object={jar} />
-      <primitive object={lid} />
-      <primitive object={vacum} />
-      <primitive object={button} />
-    </group>
-  )
 }
 
 function Tamp1() {
@@ -1191,11 +1191,8 @@ export default function Hero() {
               <Tamp1 />
               <Tamp2 />
 
-              <Jar />
-              <Lid />
-              <Vacum />
-              <JarButton />
-              <JarSet />
+              <JarPickable mode={mode} resetKey={resetKey} />
+              <JarSet mode={mode} resetKey={resetKey} />
 
               <Machine />
               <MachinePipe />
