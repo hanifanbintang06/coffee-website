@@ -929,7 +929,7 @@ export default function Hero() {
             antialias: true,
             powerPreference: 'high-performance',
             toneMapping: THREE.ACESFilmicToneMapping,
-            toneMappingExposure: 0.75,
+            toneMappingExposure: 0.6,
           }}
         >
           <ambientLight intensity={0.45} color="#fff6ea" />
