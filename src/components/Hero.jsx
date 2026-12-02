@@ -68,7 +68,7 @@ const CAM = {
     rise: 0.3,
     targetLift: 0.35,
     duration: 1.4, // lama transisi mode (detik)
-    maxYaw: 8, // sudut nengok maksimal (derajat)
+    maxYaw: 4, // sudut nengok maksimal (derajat)
   },
   mobile: {
     fitMargin: 1.15,
@@ -89,6 +89,21 @@ const YAW_DAMP = 5 // kehalusan rotasi (makin besar makin responsif)
 const YAW_DELAY_MS = 1000 // jeda setelah masuk mode gerak sebelum rotasi mouse/swipe aktif
 const DEBUG_CAM = false // true = cetak status ke console saat mouse digerakkan
 const easeInOut = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2)
+
+// Interaksi barang (mode bermain)
+const TABLE_BOX = new THREE.Box3() // diisi oleh Table, dipakai untuk membatasi area taruh
+const PICK = {
+  lift: 0.9, // PC: tinggi angkat = tinggi benda x angka ini
+  toward: 0.8, // PC: seberapa maju ke arah kamera (x ukuran benda)
+  mobileDist: 0.5, // HP: jarak dari kamera = (jarak kamera ke benda) x angka ini
+  mobileRight: 0.35, // HP: geser ke kanan (x jarak di atas)
+  mobileDown: 0.3, // HP: geser ke bawah (x jarak di atas)
+  damp: 12, // kehalusan gerak (makin besar makin cepat menempel)
+  margin: 0.02, // jarak aman dari tepi meja
+  tapMove: 10, // px, geser lebih dari ini dianggap swipe, bukan tap
+  holdDist: 0.6, // PC: jarak barang dari kamera = (jarak kamera ke barang) x angka ini
+  tilt: 1, // PC: 1 = ikut miring penuh mengelilingi kamera, 0 = tidak miring sama sekali
+}
 
 const WOOD = {
   light: '#F5C46E',
@@ -382,6 +397,213 @@ function useFilterDots(scene, opts) {
 
 const PORTA_OPTS = { plane: 'xz', count: PORTA_DOT_COUNT, threshold: PORTA_THRESHOLD }
 
+function Pickable({ url, mode, resetKey }) {
+  const { scene } = useGLTF(url)
+  const group = useRef(null)
+  const camera = useThree((s) => s.camera)
+  const gl = useThree((s) => s.gl)
+  const invalidate = useThree((s) => s.invalidate)
+
+  const info = useRef(null) // { center, size, restY } saat posisi awal
+  const held = useRef(false)
+  const pickedAt = useRef(0)
+  const dropAt = useRef(0)
+  const pointer = useRef(new THREE.Vector2())
+  const goal = useRef(new THREE.Vector3()) // offset dari posisi awal
+  const cur = useRef(new THREE.Vector3()) // offset posisi yang sedang berjalan (sudah di-damp)
+  const quat = useRef(new THREE.Quaternion())
+  const holdDist = useRef(1)
+  const raycaster = useMemo(() => new THREE.Raycaster(), [])
+    const tmp = useMemo(
+    () => ({
+      hit: new THREE.Vector3(),
+      plane: new THREE.Plane(),
+      v: new THREE.Vector3(),
+      r: new THREE.Vector3(),
+      t: new THREE.Vector3(),
+      c: new THREE.Vector3(),
+      axis: new THREE.Vector3(),
+      qt: new THREE.Quaternion(),
+    }),
+    []
+  )
+
+  useEffect(() => {
+    scene.updateWorldMatrix(true, true)
+    const box = new THREE.Box3().setFromObject(scene)
+    info.current = {
+      center: box.getCenter(new THREE.Vector3()),
+      size: box.getSize(new THREE.Vector3()),
+      restY: box.min.y,
+    }
+  }, [scene])
+
+  // titik kursor/tap pada bidang datar setinggi y
+  const hitPlane = (y) => {
+    raycaster.setFromCamera(pointer.current, camera)
+    tmp.plane.set(new THREE.Vector3(0, 1, 0), -y)
+    return raycaster.ray.intersectPlane(tmp.plane, tmp.hit)
+  }
+
+  // taruh di meja di (x, z) dunia, dibatasi area meja
+  const dropTo = (x, z) => {
+    const i = info.current
+    if (!i) return
+    if (!TABLE_BOX.isEmpty()) {
+      const hx = i.size.x / 2 + PICK.margin
+      const hz = i.size.z / 2 + PICK.margin
+      x = THREE.MathUtils.clamp(x, TABLE_BOX.min.x + hx, TABLE_BOX.max.x - hx)
+      z = THREE.MathUtils.clamp(z, TABLE_BOX.min.z + hz, TABLE_BOX.max.z - hz)
+    }
+    goal.current.set(x - i.center.x, 0, z - i.center.z)
+    dropAt.current = performance.now()
+    held.current = false
+    invalidate()
+  }
+
+  const setPointer = (clientX, clientY) => {
+    const r = gl.domElement.getBoundingClientRect()
+    pointer.current.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1)
+  }
+
+  // keluar mode bermain saat sedang memegang: taruh di tempat terakhir
+  useEffect(() => {
+    if (mode !== 'move' && held.current && group.current && info.current) {
+      const g = group.current
+      dropTo(g.position.x + info.current.center.x, g.position.z + info.current.center.z)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode])
+
+  // reset ke posisi semula
+  useEffect(() => {
+    held.current = false
+    goal.current.set(0, 0, 0)
+    invalidate()
+  }, [resetKey, invalidate])
+
+  useEffect(() => {
+    const el = gl.domElement
+    let down = null
+
+    const onMove = (e) => {
+      if (e.pointerType !== 'mouse' || !held.current) return
+      setPointer(e.clientX, e.clientY)
+      invalidate()
+    }
+    const onDown = (e) => {
+      down = { x: e.clientX, y: e.clientY }
+    }
+    const onClick = (e) => {
+      if (!held.current || performance.now() - pickedAt.current < 250) return
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > PICK.tapMove) return
+      setPointer(e.clientX, e.clientY)
+      const i = info.current
+      if (!i) return
+      const p = hitPlane(i.restY)
+      if (!p) return
+      dropTo(p.x, p.z)
+    }
+
+    window.addEventListener('pointermove', onMove)
+    el.addEventListener('pointerdown', onDown)
+    el.addEventListener('click', onClick)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      el.removeEventListener('pointerdown', onDown)
+      el.removeEventListener('click', onClick)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gl, camera, invalidate])
+
+    useFrame((_, delta) => {
+    const g = group.current
+    const i = info.current
+    if (!g || !i) return
+    const d = Math.min(delta, 0.05)
+    let tiltAngle = 0
+
+    if (held.current) {
+      if (LOW_END) {
+        // HP: menempel di dekat kamera, agak ke kanan-bawah
+        const dist = camera.position.distanceTo(i.center) * PICK.mobileDist
+        camera.getWorldDirection(tmp.v)
+        tmp.r.crossVectors(tmp.v, camera.up).normalize()
+        const t = camera.position
+          .clone()
+          .addScaledVector(tmp.v, dist)
+          .addScaledVector(tmp.r, dist * PICK.mobileRight)
+          .addScaledVector(camera.up, -dist * PICK.mobileDown)
+        goal.current.set(t.x - i.center.x, t.y - i.center.y, t.z - i.center.z)
+      } else {
+        // PC: orbit di bola sekitar kamera, jarak tetap
+        raycaster.setFromCamera(pointer.current, camera)
+        const dir = raycaster.ray.direction
+        tmp.t.copy(camera.position).addScaledVector(dir, holdDist.current)
+        goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
+
+        // miring mengikuti sudut naik kursor, relatif terhadap arah ke posisi awal barang
+        const restPitch = Math.asin(tmp.v.copy(i.center).sub(camera.position).normalize().y)
+        tiltAngle = (Math.asin(dir.y) - restPitch) * PICK.tilt
+      }
+    }
+
+    // rotasi: berputar di sumbu kanan kamera
+    tmp.axis.setFromMatrixColumn(camera.matrixWorld, 0).normalize()
+    tmp.qt.setFromAxisAngle(tmp.axis, tiltAngle)
+    const k = 1 - Math.exp(-PICK.damp * d)
+    quat.current.slerp(tmp.qt, k)
+
+    // posisi: damp offset, lalu kompensasi supaya rotasi berpusat di tengah barang
+    cur.current.x = THREE.MathUtils.damp(cur.current.x, goal.current.x, PICK.damp, d)
+    cur.current.y = THREE.MathUtils.damp(cur.current.y, goal.current.y, PICK.damp, d)
+    cur.current.z = THREE.MathUtils.damp(cur.current.z, goal.current.z, PICK.damp, d)
+
+    g.quaternion.copy(quat.current)
+    tmp.c.copy(i.center).applyQuaternion(quat.current)
+    g.position.copy(i.center).add(cur.current).sub(tmp.c)
+
+    if (
+      held.current ||
+      cur.current.distanceTo(goal.current) > 1e-4 ||
+      quat.current.angleTo(tmp.qt) > 1e-4
+    ) {
+      invalidate()
+    }
+  })
+
+  return (
+    <group ref={group}>
+      <primitive
+        object={scene}
+        onPointerOver={() => {
+          if (mode === 'move' && !held.current) document.body.style.cursor = 'pointer'
+        }}
+        onPointerOut={() => {
+          document.body.style.cursor = ''
+        }}
+        onClick={(e) => {
+          if (performance.now() - dropAt.current < 300) return
+          if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
+          e.stopPropagation()
+          pointer.current.copy(e.pointer)
+          held.current = true
+          if (info.current) {
+            holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
+          }
+          pickedAt.current = performance.now()
+          document.body.style.cursor = ''
+          invalidate()
+        }}
+      />
+    </group>
+  )
+}
+
+function Mug2(props) {
+  return <Pickable url={MUG2_URL} {...props} />
+}
+
 function Model() {
   const { scene } = useGLTF(MODEL_URL)
   useFilterDots(scene, PORTA_OPTS)
@@ -433,6 +655,8 @@ function Table() {
       m.material = woodMaterial
     })
     fitWood(woodMaterial, targets, WOOD)
+
+    if (targets[0]) TABLE_BOX.setFromObject(targets[0])
 
     if (DEBUG_TABLE) {
       console.table(
@@ -520,11 +744,6 @@ function MachineButton3() {
 
 function Mug() {
   const { scene } = useGLTF(MUG_URL)
-  return <primitive object={scene} />
-}
-
-function Mug2() {
-  const { scene } = useGLTF(MUG2_URL)
   return <primitive object={scene} />
 }
 
@@ -920,6 +1139,7 @@ export default function Hero() {
   const focusRef = useRef(null)
   const [mode, setMode] = useState('idle') // 'idle' = diam, 'move' = bisa gerak
   const isMove = mode === 'move'
+  const [resetKey, setResetKey] = useState(0)
 
   // kunci scroll halaman selama mode gerak
   useEffect(() => {
@@ -940,7 +1160,7 @@ export default function Hero() {
           dpr={[1, 1.5]}
           camera={{ position: [0, 2, 6], fov: 45 }}
           gl={{
-            antialias: true,
+            antialias: true, // bisa ganti ke !LOW_END klo mo lbh enteng di mobile
             powerPreference: 'high-performance',
             toneMapping: THREE.ACESFilmicToneMapping,
             toneMappingExposure: 0.6,
@@ -956,7 +1176,7 @@ export default function Hero() {
               <Table />
               <Model />
               <Mug />
-              <Mug2 />
+              <Mug2 mode={mode} resetKey={resetKey} />
               <Scales />
               <Filter />
               <MilkCup />
@@ -1021,18 +1241,30 @@ export default function Hero() {
         <p className="text-sm text-neutral-400">Scroll ke bawah ↓</p>
       </div>
 
-      {/* tombol kembali (kanan atas), hanya tampil di mode gerak */}
-      <button
-        type="button"
-        onClick={() => setMode('idle')}
-        aria-label="Kembali ke mode diam"
-        tabIndex={isMove ? 0 : -1}
-        className={`absolute right-6 top-6 rounded-full bg-neutral-900/85 px-5 py-2.5 text-sm font-medium text-white backdrop-blur transition-opacity duration-500 hover:bg-neutral-900 ${
+      {/* tombol kanan atas: reset + kembali, hanya tampil di mode gerak */}
+      <div
+        className={`absolute right-6 top-6 flex gap-2 transition-opacity duration-500 ${
           isMove ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        ← Kembali
-      </button>
+        <button
+          type="button"
+          onClick={() => setResetKey((k) => k + 1)}
+          tabIndex={isMove ? 0 : -1}
+          className="rounded-full bg-neutral-900/85 px-5 py-2.5 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
+        >
+          ↺ Reset
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode('idle')}
+          aria-label="Kembali ke mode diam"
+          tabIndex={isMove ? 0 : -1}
+          className="rounded-full bg-neutral-900/85 px-5 py-2.5 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
+        >
+          ← Kembali
+        </button>
+      </div>
     </section>
   )
 }
