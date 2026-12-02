@@ -62,10 +62,24 @@ const FIT_MARGIN = 1
 const FIT_MARGIN_MOBILE = 1.15 
 const CAMERA_LIFT = 0.6
 
-const PLAY_FORWARD = 0.4 // seberapa maju: jarak ke target dipotong 30%
-const PLAY_RISE = 0.3 // seberapa dari atas (makin besar = sudut makin curam)
-const PLAY_TARGET_LIFT = 0.35 // titik bidik di mode gerak (0 = tengah, makin besar = makin ke atas)
-const CAMERA_DAMP = 3 // makin besar = transisi makin cepat
+const CAM = {
+  desktop: {
+    fitMargin: 1, // makin besar, isi scene makin kecil di layar
+    lift: 0.6, // titik bidik mode diam
+    forward: 0.4, // seberapa maju saat mode gerak (jarak dipotong 40%)
+    rise: 0.3, // seberapa dari atas saat mode gerak
+    targetLift: 0.35, // titik bidik mode gerak
+    damp: 3, // kecepatan transisi
+  },
+  mobile: {
+    fitMargin: 1.15,
+    lift: 0.6,
+    forward: 0.6, // lebih maju dari desktop
+    rise: 0.3,
+    targetLift: 0.4,
+    damp: 3,
+  },
+}
 
 const WOOD = {
   light: '#F5C46E',
@@ -637,21 +651,21 @@ function CameraRig({ targetRef, mode }) {
   const size = useThree((s) => s.size)
   const invalidate = useThree((s) => s.invalidate)
 
-  const poses = useRef(null) // dua pose kamera: idle dan play
+  const poses = useRef(null)
   const progress = useRef(0) // 0 = mode diam, 1 = mode gerak
   const goal = useRef(0)
+  const damp = useRef(CAM.desktop.damp)
   const tmpTarget = useMemo(() => new THREE.Vector3(), [])
 
   const applyPose = (t) => {
     const p = poses.current
     if (!p) return
-    const e = t * t * (3 - 2 * t) // ease in-out supaya mulai dan berhentinya halus
+    const e = t * t * (3 - 2 * t)
     camera.position.lerpVectors(p.idle.pos, p.play.pos, e)
     tmpTarget.lerpVectors(p.idle.target, p.play.target, e)
     camera.lookAt(tmpTarget)
   }
 
-  // hitung dua pose (diulang saat ukuran layar berubah)
   useEffect(() => {
     const group = targetRef.current
     if (!group) return
@@ -665,24 +679,26 @@ function CameraRig({ targetRef, mode }) {
 
     const fov = THREE.MathUtils.degToRad(camera.fov)
     const aspect = size.width / size.height
+    const cfg = aspect < 1 ? CAM.mobile : CAM.desktop // pilih set pengaturan
+    damp.current = cfg.damp
+
     const alongZ = Math.abs(FRONT.z) > 0.5
     const width = alongZ ? s.x : s.z
     const depth = alongZ ? s.z : s.x
 
     const distForHeight = s.y / 2 / Math.tan(fov / 2)
     const distForWidth = width / 2 / (Math.tan(fov / 2) * aspect)
-    const margin = aspect < 1 ? FIT_MARGIN_MOBILE : FIT_MARGIN
-    const dist = Math.max(distForHeight, distForWidth) * margin + depth / 2
+    const dist = Math.max(distForHeight, distForWidth) * cfg.fitMargin + depth / 2
 
-    // pose mode diam (sama seperti sebelumnya)
+    // pose mode diam
     const idleDir = FRONT.clone().normalize()
-    const idleTarget = new THREE.Vector3(center.x, center.y + s.y * CAMERA_LIFT, center.z)
+    const idleTarget = new THREE.Vector3(center.x, center.y + s.y * cfg.lift, center.z)
     const idlePos = idleTarget.clone().addScaledVector(idleDir, dist)
 
-    // pose mode gerak: lebih dekat dan lebih dari atas
-    const playDir = new THREE.Vector3(FRONT.x, FRONT.y + PLAY_RISE, FRONT.z).normalize()
-    const playTarget = new THREE.Vector3(center.x, center.y + s.y * PLAY_TARGET_LIFT, center.z)
-    const playPos = playTarget.clone().addScaledVector(playDir, dist * (1 - PLAY_FORWARD))
+    // pose mode gerak
+    const playDir = new THREE.Vector3(FRONT.x, FRONT.y + cfg.rise, FRONT.z).normalize()
+    const playTarget = new THREE.Vector3(center.x, center.y + s.y * cfg.targetLift, center.z)
+    const playPos = playTarget.clone().addScaledVector(playDir, dist * (1 - cfg.forward))
 
     poses.current = {
       idle: { pos: idlePos, target: idleTarget },
@@ -698,13 +714,11 @@ function CameraRig({ targetRef, mode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [camera, size, targetRef, invalidate])
 
-  // ganti tujuan saat mode berubah
   useEffect(() => {
     goal.current = mode === 'move' ? 1 : 0
     invalidate()
   }, [mode, invalidate])
 
-  // animasi: terus minta frame baru sampai sampai tujuan
   useFrame((_, delta) => {
     if (!poses.current) return
 
@@ -717,8 +731,8 @@ function CameraRig({ targetRef, mode }) {
       return
     }
 
-    const dt = Math.min(delta, 0.05) // cegah lompatan setelah lama tidak render
-    progress.current = THREE.MathUtils.damp(progress.current, goal.current, CAMERA_DAMP, dt)
+    const dt = Math.min(delta, 0.05)
+    progress.current = THREE.MathUtils.damp(progress.current, goal.current, damp.current, dt)
     applyPose(progress.current)
     invalidate()
   })
