@@ -44,6 +44,22 @@ const MACHINE2_BUTTON3_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm3-
 const DEBUG_TABLE = false
 const WOOD_MESH_NAME = ''
 
+// Filter: piksel putih -> polkadot hitam di atas warna besi
+const FILTER_BASE_COLOR = '#7a7a78' // warna dasar (samakan dengan tepi besi)
+const FILTER_DOT_COLOR = '#000000'
+const FILTER_WHITE_THRESHOLD = 0.35 // kecerahan (linear) di atas ini dianggap "putih"
+const FILTER_DOT_COUNT = 14 // makin besar = titik makin kecil dan rapat
+const FILTER_DOT_RADIUS = 0.28 // 0-0.5
+
+// Portafilter: bagian putih di dalam keranjang
+const PORTA_DOT_COUNT = 24 // makin besar = titik makin kecil dan rapat
+const PORTA_THRESHOLD = 0.6 // lebih tinggi dari filter, supaya besi abu terang tidak ikut
+
+// Toples ke-2 (di kiri toples pertama)
+const JAR2_GAP = 1.2 // jarak geser = lebar toples x angka ini (makin besar = makin jauh ke kiri)
+const JAR2_Y = 0
+const JAR2_Z = 0
+
 const FRONT = new THREE.Vector3(0, 0.1, 1)
 const FIT_MARGIN = 1
 const CAMERA_LIFT = 0.6
@@ -135,7 +151,6 @@ function createGlassMaterial() {
   })
 }
 
-// Pasang material kaca ke mesh di sebuah scene (semua mesh, atau yang lolos filter)
 const ALL_MESHES = () => true
 
 function useGlass(scene, filter = ALL_MESHES) {
@@ -229,8 +244,107 @@ function useWood(scene, cfg = WOOD_MINI) {
   useEffect(() => () => material.dispose(), [material])
 }
 
+function patchDotMaterial(material, geometry, opts = {}) {
+  geometry.computeBoundingBox()
+  const box = geometry.boundingBox
+  const size = box.getSize(new THREE.Vector3())
+
+    // sumbu tertipis = normal piringan; dua sumbu lain = bidang titik
+  const axes = [
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(0, 0, 1),
+  ]
+  const order = opts.plane === 'xz'
+    ? [1, 0, 2] // alas keranjang menghadap atas (sumbu Y), titik di bidang X-Z
+    : [0, 1, 2].sort((a, b) => size.getComponent(a) - size.getComponent(b))
+  const longest = Math.max(size.getComponent(order[1]), size.getComponent(order[2]))
+
+  const uniforms = {
+    uDotColor: { value: new THREE.Color(FILTER_DOT_COLOR) },
+    uDotBase: { value: new THREE.Color(FILTER_BASE_COLOR) },
+    uDotMin: { value: box.min.clone() },
+    uDotA: { value: axes[order[1]] },
+    uDotB: { value: axes[order[2]] },
+    uDotCell: { value: longest / (opts.count ?? FILTER_DOT_COUNT) },
+    uDotRadius: { value: FILTER_DOT_RADIUS },
+    uDotThreshold: { value: opts.threshold ?? FILTER_WHITE_THRESHOLD },
+  }
+
+  material.customProgramCacheKey = () => 'filter-dots-v2'
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms)
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vDotLocal;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvDotLocal = transformed;'
+      )
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vDotLocal;
+        uniform vec3 uDotColor;
+        uniform vec3 uDotBase;
+        uniform vec3 uDotMin;
+        uniform vec3 uDotA;
+        uniform vec3 uDotB;
+        uniform float uDotCell;
+        uniform float uDotRadius;
+        uniform float uDotThreshold;`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        // diffuseColor di sini = warna asli (texture x color x vertex color)
+        float lum = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
+        float whiteMask = smoothstep(uDotThreshold - 0.05, uDotThreshold + 0.05, lum);
+
+        vec3 dp = vDotLocal - uDotMin;
+        vec2 c = vec2(dot(dp, uDotA), dot(dp, uDotB)) / uDotCell;
+        c.x += mod(floor(c.y), 2.0) * 0.5;
+        float d = length(fract(c) - 0.5);
+        float aa = fwidth(d);
+        float dotMask = 1.0 - smoothstep(uDotRadius - aa, uDotRadius + aa, d);
+
+        vec3 dotted = mix(uDotBase, uDotColor, dotMask);
+        diffuseColor.rgb = mix(diffuseColor.rgb, dotted, whiteMask);`
+      )
+  }
+  material.needsUpdate = true
+  return material
+}
+
+function useFilterDots(scene, opts) {
+  const invalidate = useThree((s) => s.invalidate)
+
+  useEffect(() => {
+    const created = []
+
+    scene.traverse((o) => {
+      if (!o.isMesh) return
+      const clone = (mat) => {
+        const m = patchDotMaterial(mat.clone(), o.geometry, opts)
+        m.side = THREE.DoubleSide
+        created.push(m)
+        return m
+      }
+      o.material = Array.isArray(o.material) ? o.material.map(clone) : clone(o.material)
+    })
+
+    invalidate()
+    return () => created.forEach((m) => m.dispose())
+  }, [scene, invalidate])
+}
+
+const PORTA_OPTS = { plane: 'xz', count: PORTA_DOT_COUNT, threshold: PORTA_THRESHOLD }
+
 function Model() {
   const { scene } = useGLTF(MODEL_URL)
+  useFilterDots(scene, PORTA_OPTS)
   return <primitive object={scene} />
 }
 
@@ -381,6 +495,7 @@ function Scales() {
 
 function Filter() {
   const { scene } = useGLTF(FILTER_URL)
+  useFilterDots(scene)
   return <primitive object={scene} />
 }
 
@@ -405,6 +520,37 @@ function JarButton() {
   const { scene } = useGLTF(JAR_BUTTON_URL)
   useWood(scene)
   return <primitive object={scene} />
+}
+
+function useClonedScene(url) {
+  const { scene } = useGLTF(url)
+  return useMemo(() => scene.clone(true), [scene])
+}
+
+function JarSet() {
+  const jar = useClonedScene(JAR_URL)
+  const lid = useClonedScene(LID_URL)
+  const vacum = useClonedScene(VACUM_URL)
+  const button = useClonedScene(JAR_BUTTON_URL)
+
+  useGlass(jar)
+  useWood(vacum)
+  useWood(button)
+
+  // geser sebesar lebar toples, jadi tidak perlu menebak satuan scene
+  const offsetX = useMemo(() => {
+    const box = new THREE.Box3().setFromObject(jar)
+    return -(box.max.x - box.min.x) * JAR2_GAP
+  }, [jar])
+
+  return (
+    <group position={[offsetX, JAR2_Y, JAR2_Z]}>
+      <primitive object={jar} />
+      <primitive object={lid} />
+      <primitive object={vacum} />
+      <primitive object={button} />
+    </group>
+  )
 }
 
 function Weiss() {
@@ -609,6 +755,7 @@ export default function Hero() {
               <Lid />
               <Vacum />
               <JarButton />
+              <JarSet />
               <Weiss />
 
               <Machine />
@@ -616,7 +763,7 @@ export default function Hero() {
               <MachineButton1 />
               <MachineButton2 />
               <MachineButton3 />
-
+              
               <Machine2 />
               <Machine2Funnel />
               <Machine2Funnel2 />
