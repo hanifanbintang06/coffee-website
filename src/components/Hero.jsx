@@ -6,7 +6,39 @@ import { useGLTF, Environment } from '@react-three/drei'
 const MODEL_URL = `${import.meta.env.BASE_URL}models/portfilter-v1.glb`
 const BG_URL = `${import.meta.env.BASE_URL}models/background-v1.glb`
 const TABLE_URL = `${import.meta.env.BASE_URL}models/meja-v1.glb`
+const MUG_URL = `${import.meta.env.BASE_URL}models/cangkir-v1.glb`
+const MUG2_URL = `${import.meta.env.BASE_URL}models/cangkir1-v1.glb`
+const SCALES_URL = `${import.meta.env.BASE_URL}models/timbangan-v1.glb`
+const FILTER_URL = `${import.meta.env.BASE_URL}models/filter-v1.glb`
+const WEISS_URL = `${import.meta.env.BASE_URL}models/weiss-v1.glb`
+const MILKCUP_URL = `${import.meta.env.BASE_URL}models/milkcup-v2.glb`
+const DISTRIBUTION_URL = `${import.meta.env.BASE_URL}models/distribution-v3.glb`
+const MINITABLE_URL = `${import.meta.env.BASE_URL}models/minitable-v1.glb`
+
+const TAMP1_URL = `${import.meta.env.BASE_URL}models/tamp1-v4.glb`
+const TAMP2_URL = `${import.meta.env.BASE_URL}models/tamp2-v5.glb`
+
+const MILK_URL = `${import.meta.env.BASE_URL}models/milk/milk-v1.glb`
+const LID1_MILK_URL = `${import.meta.env.BASE_URL}models/milk/tutup1-v1.glb`
+const LID2_MILK_URL = `${import.meta.env.BASE_URL}models/milk/tutup2-v1.glb`
+
+const JAR_URL = `${import.meta.env.BASE_URL}models/toples/bening-v1.glb`
+const LID_URL = `${import.meta.env.BASE_URL}models/toples/tutup-v1.glb`
+const VACUM_URL = `${import.meta.env.BASE_URL}models/toples/vacum-v1.glb`
+const JAR_BUTTON_URL = `${import.meta.env.BASE_URL}models/toples/button-v1.glb`
+
 const MACHINE_URL = `${import.meta.env.BASE_URL}models/mesin/mesin-v1.glb`
+const MACHINE_PIPE_URL = `${import.meta.env.BASE_URL}models/mesin/pipe-v1.glb`
+const MACHINE_BUTTON1_URL = `${import.meta.env.BASE_URL}models/mesin/button1-v1.glb`
+const MACHINE_BUTTON2_URL = `${import.meta.env.BASE_URL}models/mesin/button2-v1.glb`
+const MACHINE_BUTTON3_URL = `${import.meta.env.BASE_URL}models/mesin/button3-v1.glb`
+
+const MACHINE2_URL = `${import.meta.env.BASE_URL}models/mesin2/mesin-v1 (1).glb`
+const MACHINE2_FUNNEL_URL = `${import.meta.env.BASE_URL}models/mesin2/corong-v1.glb`
+const MACHINE2_LID_URL = `${import.meta.env.BASE_URL}models/mesin2/tutup-v1 (1).glb`
+const MACHINE2_BUTTON1_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm1-v1.glb`
+const MACHINE2_BUTTON2_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm2-v1.glb`
+const MACHINE2_BUTTON3_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm3-v1.glb`
 
 const DEBUG_TABLE = false
 const WOOD_MESH_NAME = ''
@@ -213,6 +245,141 @@ function Machine() {
   return <primitive object={scene} />
 }
 
+function MachinePipe() {
+  const { scene } = useGLTF(MACHINE_PIPE_URL)
+  return <primitive object={scene} />
+}
+
+function MachineButton1() {
+  const { scene } = useGLTF(MACHINE_BUTTON1_URL)
+  return <primitive object={scene} />
+}
+
+function MachineButton2() {
+  const { scene } = useGLTF(MACHINE_BUTTON2_URL)
+  return <primitive object={scene} />
+}
+
+function MachineButton3() {
+  const { scene } = useGLTF(MACHINE_BUTTON3_URL)
+  return <primitive object={scene} />
+}
+
+function Mug() {
+  const { scene } = useGLTF(MUG_URL)
+  return <primitive object={scene} />
+}
+
+function Mug2() {
+  const { scene } = useGLTF(MUG2_URL)
+  return <primitive object={scene} />
+}
+
+function Scales() {
+  const { scene } = useGLTF(SCALES_URL)
+  return <primitive object={scene} />
+}
+
+function Filter() {
+  const { scene } = useGLTF(FILTER_URL)
+  return <primitive object={scene} />
+}
+
+function Jar() {
+  const { scene } = useGLTF(JAR_URL)
+  return <primitive object={scene} />
+}
+
+function Lid() {
+  const { scene } = useGLTF(LID_URL)
+  return <primitive object={scene} />
+}
+
+function Vacum() {
+  const { scene } = useGLTF(VACUM_URL)
+  return <primitive object={scene} />
+}
+
+function JarButton() {
+  const { scene } = useGLTF(JAR_BUTTON_URL)
+  return <primitive object={scene} />
+}
+
+function Weiss() {
+  const { scene } = useGLTF(WEISS_URL)
+  return <primitive object={scene} />
+}
+
+function MilkCup() {
+  const { scene } = useGLTF(MILKCUP_URL)
+  return <primitive object={scene} />
+}
+
+function Distribution() {
+  const { scene } = useGLTF(DISTRIBUTION_URL)
+  return <primitive object={scene} />
+}
+
+function Tamp1() {
+  const { scene } = useGLTF(TAMP1_URL)
+  return <primitive object={scene} />
+}
+
+function Tamp2() {
+  const { scene } = useGLTF(TAMP2_URL)
+  return <primitive object={scene} />
+}
+
+function Milk() {
+  const { scene } = useGLTF(MILK_URL)
+  return <primitive object={scene} />
+}
+
+function MilkLid1() {
+  const { scene } = useGLTF(LID1_MILK_URL)
+  return <primitive object={scene} />
+}
+
+function MilkLid2() {
+  const { scene } = useGLTF(LID2_MILK_URL)
+  return <primitive object={scene} />
+}
+
+function MiniTable() {
+  const { scene } = useGLTF(MINITABLE_URL)
+  return <primitive object={scene} />
+}
+
+function Machine2() {
+  const { scene } = useGLTF(MACHINE2_URL)
+  return <primitive object={scene} />
+}
+
+function Machine2Funnel() {
+  const { scene } = useGLTF(MACHINE2_FUNNEL_URL)
+  return <primitive object={scene} />
+}
+
+function Machine2Lid() {
+  const { scene } = useGLTF(MACHINE2_LID_URL)
+  return <primitive object={scene} />
+}
+
+function Machine2Button1() {
+  const { scene } = useGLTF(MACHINE2_BUTTON1_URL)
+  return <primitive object={scene} />
+}
+
+function Machine2Button2() {
+  const { scene } = useGLTF(MACHINE2_BUTTON2_URL)
+  return <primitive object={scene} />
+}
+
+function Machine2Button3() {
+  const { scene } = useGLTF(MACHINE2_BUTTON3_URL)
+  return <primitive object={scene} />
+}
+
 function CameraRig({ targetRef }) {
   const camera = useThree((s) => s.camera)
   const size = useThree((s) => s.size)
@@ -260,7 +427,38 @@ function CameraRig({ targetRef }) {
 useGLTF.preload(MODEL_URL)
 useGLTF.preload(BG_URL)
 useGLTF.preload(TABLE_URL)
+useGLTF.preload(MUG_URL)
+useGLTF.preload(MUG2_URL)
+useGLTF.preload(SCALES_URL)
+useGLTF.preload(WEISS_URL)
+useGLTF.preload(MILKCUP_URL)
+useGLTF.preload(DISTRIBUTION_URL)
+useGLTF.preload(MINITABLE_URL)
+
+useGLTF.preload(MILK_URL)
+useGLTF.preload(LID1_MILK_URL)
+useGLTF.preload(LID2_MILK_URL)
+
+useGLTF.preload(TAMP1_URL)
+useGLTF.preload(TAMP2_URL)
+
+useGLTF.preload(JAR_URL)
+useGLTF.preload(LID_URL)
+useGLTF.preload(VACUM_URL)
+useGLTF.preload(JAR_BUTTON_URL)
+
 useGLTF.preload(MACHINE_URL)
+useGLTF.preload(MACHINE_PIPE_URL)
+useGLTF.preload(MACHINE_BUTTON1_URL)
+useGLTF.preload(MACHINE_BUTTON2_URL)
+useGLTF.preload(MACHINE_BUTTON3_URL)
+
+useGLTF.preload(MACHINE2_URL)
+useGLTF.preload(MACHINE2_FUNNEL_URL)
+useGLTF.preload(MACHINE2_LID_URL)
+useGLTF.preload(MACHINE2_BUTTON1_URL)
+useGLTF.preload(MACHINE2_BUTTON2_URL)
+useGLTF.preload(MACHINE2_BUTTON3_URL)
 
 export default function Hero() {
   const focusRef = useRef(null)
@@ -273,7 +471,7 @@ export default function Hero() {
           dpr={[1, 1.5]}
           camera={{ position: [0, 2, 6], fov: 45 }}
           gl={{
-            antialias: false,
+            antialias: true,
             powerPreference: 'high-performance',
             toneMapping: THREE.ACESFilmicToneMapping,
             toneMappingExposure: 0.75,
@@ -288,7 +486,39 @@ export default function Hero() {
             <group ref={focusRef}>
               <Table />
               <Model />
+              <Mug />
+              <Mug2 />
+              <Scales />
+              <Filter />
+              <MilkCup />
+              <Distribution />
+              <MiniTable />
+
+              <Milk />
+              <MilkLid1 />
+              <MilkLid2 />
+
+              <Tamp1 />
+              <Tamp2 />
+
+              <Jar />
+              <Lid />
+              <Vacum />
+              <JarButton />
+              <Weiss />
+
               <Machine />
+              <MachinePipe />
+              <MachineButton1 />
+              <MachineButton2 />
+              <MachineButton3 />
+
+              <Machine2 />
+              <Machine2Funnel />
+              <Machine2Lid />
+              <Machine2Button1 />
+              <Machine2Button2 />
+              <Machine2Button3 />
             </group>
             <CameraRig targetRef={focusRef} />
             <Environment preset="apartment" environmentIntensity={0.65} />
