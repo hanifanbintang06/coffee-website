@@ -1,6 +1,6 @@
-import { Suspense, useEffect, useMemo, useRef } from 'react'
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { Canvas, useThree } from '@react-three/fiber'
+import { Canvas, useThree, useFrame } from '@react-three/fiber'
 import { useGLTF, Environment } from '@react-three/drei'
 
 const MODEL_URL = `${import.meta.env.BASE_URL}models/portfilter-v1.glb`
@@ -44,18 +44,15 @@ const MACHINE2_BUTTON3_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm3-
 const DEBUG_TABLE = false
 const WOOD_MESH_NAME = ''
 
-// Filter: piksel putih -> polkadot hitam di atas warna besi
 const FILTER_BASE_COLOR = '#7a7a78' // warna dasar (samakan dengan tepi besi)
 const FILTER_DOT_COLOR = '#000000'
 const FILTER_WHITE_THRESHOLD = 0.35 // kecerahan (linear) di atas ini dianggap "putih"
 const FILTER_DOT_COUNT = 14 // makin besar = titik makin kecil dan rapat
 const FILTER_DOT_RADIUS = 0.28 // 0-0.5
 
-// Portafilter: bagian putih di dalam keranjang
 const PORTA_DOT_COUNT = 24 // makin besar = titik makin kecil dan rapat
 const PORTA_THRESHOLD = 0.6 // lebih tinggi dari filter, supaya besi abu terang tidak ikut
 
-// Toples ke-2 (di kiri toples pertama)
 const JAR2_GAP = 1.2 // jarak geser = lebar toples x angka ini (makin besar = makin jauh ke kiri)
 const JAR2_Y = 0
 const JAR2_Z = 0
@@ -64,6 +61,11 @@ const FRONT = new THREE.Vector3(0, 0.1, 1)
 const FIT_MARGIN = 1
 const FIT_MARGIN_MOBILE = 1.15 
 const CAMERA_LIFT = 0.6
+
+const PLAY_FORWARD = 0.4 // seberapa maju: jarak ke target dipotong 30%
+const PLAY_RISE = 0.3 // seberapa dari atas (makin besar = sudut makin curam)
+const PLAY_TARGET_LIFT = 0.35 // titik bidik di mode gerak (0 = tengah, makin besar = makin ke atas)
+const CAMERA_DAMP = 3 // makin besar = transisi makin cepat
 
 const WOOD = {
   light: '#F5C46E',
@@ -630,11 +632,26 @@ function Machine2Button3() {
   return <primitive object={scene} />
 }
 
-function CameraRig({ targetRef }) {
+function CameraRig({ targetRef, mode }) {
   const camera = useThree((s) => s.camera)
   const size = useThree((s) => s.size)
   const invalidate = useThree((s) => s.invalidate)
 
+  const poses = useRef(null) // dua pose kamera: idle dan play
+  const progress = useRef(0) // 0 = mode diam, 1 = mode gerak
+  const goal = useRef(0)
+  const tmpTarget = useMemo(() => new THREE.Vector3(), [])
+
+  const applyPose = (t) => {
+    const p = poses.current
+    if (!p) return
+    const e = t * t * (3 - 2 * t) // ease in-out supaya mulai dan berhentinya halus
+    camera.position.lerpVectors(p.idle.pos, p.play.pos, e)
+    tmpTarget.lerpVectors(p.idle.target, p.play.target, e)
+    camera.lookAt(tmpTarget)
+  }
+
+  // hitung dua pose (diulang saat ukuran layar berubah)
   useEffect(() => {
     const group = targetRef.current
     if (!group) return
@@ -645,12 +662,6 @@ function CameraRig({ targetRef }) {
 
     const center = box.getCenter(new THREE.Vector3())
     const s = box.getSize(new THREE.Vector3())
-
-    const target = new THREE.Vector3(
-      center.x,
-      center.y + s.y * CAMERA_LIFT,
-      center.z
-    )
 
     const fov = THREE.MathUtils.degToRad(camera.fov)
     const aspect = size.width / size.height
@@ -663,14 +674,54 @@ function CameraRig({ targetRef }) {
     const margin = aspect < 1 ? FIT_MARGIN_MOBILE : FIT_MARGIN
     const dist = Math.max(distForHeight, distForWidth) * margin + depth / 2
 
-    const dir = FRONT.clone().normalize()
-    camera.position.copy(target).addScaledVector(dir, dist)
+    // pose mode diam (sama seperti sebelumnya)
+    const idleDir = FRONT.clone().normalize()
+    const idleTarget = new THREE.Vector3(center.x, center.y + s.y * CAMERA_LIFT, center.z)
+    const idlePos = idleTarget.clone().addScaledVector(idleDir, dist)
+
+    // pose mode gerak: lebih dekat dan lebih dari atas
+    const playDir = new THREE.Vector3(FRONT.x, FRONT.y + PLAY_RISE, FRONT.z).normalize()
+    const playTarget = new THREE.Vector3(center.x, center.y + s.y * PLAY_TARGET_LIFT, center.z)
+    const playPos = playTarget.clone().addScaledVector(playDir, dist * (1 - PLAY_FORWARD))
+
+    poses.current = {
+      idle: { pos: idlePos, target: idleTarget },
+      play: { pos: playPos, target: playTarget },
+    }
+
     camera.near = dist / 100
     camera.far = dist * 1000
-    camera.lookAt(target)
     camera.updateProjectionMatrix()
+
+    applyPose(progress.current)
     invalidate()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [camera, size, targetRef, invalidate])
+
+  // ganti tujuan saat mode berubah
+  useEffect(() => {
+    goal.current = mode === 'move' ? 1 : 0
+    invalidate()
+  }, [mode, invalidate])
+
+  // animasi: terus minta frame baru sampai sampai tujuan
+  useFrame((_, delta) => {
+    if (!poses.current) return
+
+    const diff = goal.current - progress.current
+    if (Math.abs(diff) < 0.0005) {
+      if (diff !== 0) {
+        progress.current = goal.current
+        applyPose(progress.current)
+      }
+      return
+    }
+
+    const dt = Math.min(delta, 0.05) // cegah lompatan setelah lama tidak render
+    progress.current = THREE.MathUtils.damp(progress.current, goal.current, CAMERA_DAMP, dt)
+    applyPose(progress.current)
+    invalidate()
+  })
 
   return null
 }
@@ -685,6 +736,7 @@ useGLTF.preload(WEISS_URL)
 useGLTF.preload(MILKCUP_URL)
 useGLTF.preload(DISTRIBUTION_URL)
 useGLTF.preload(MINITABLE_URL)
+useGLTF.preload(FILTER_URL)
 
 useGLTF.preload(MILK_URL)
 useGLTF.preload(LID1_MILK_URL)
@@ -712,12 +764,35 @@ useGLTF.preload(MACHINE2_BUTTON1_URL)
 useGLTF.preload(MACHINE2_BUTTON2_URL)
 useGLTF.preload(MACHINE2_BUTTON3_URL)
 
+function ModeSync({ mode }) {
+  const invalidate = useThree((s) => s.invalidate)
+
+  useEffect(() => {
+    invalidate()
+  }, [mode, invalidate])
+
+  return null
+}
+
 export default function Hero() {
   const focusRef = useRef(null)
+  const [mode, setMode] = useState('idle') // 'idle' = diam, 'move' = bisa gerak
+  const isMove = mode === 'move'
+
+  // kunci scroll halaman selama mode gerak
+  useEffect(() => {
+    if (!isMove) return
+    const prev = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prev
+    }
+  }, [isMove])
 
   return (
     <section id="hero" className="relative h-svh w-full overflow-hidden bg-neutral-950">
-      <div className="absolute inset-0">
+      {/* touch-action none saat mode gerak supaya drag di layar sentuh tidak men-scroll halaman */}
+      <div className="absolute inset-0" style={{ touchAction: isMove ? 'none' : 'auto' }}>
         <Canvas
           frameloop="demand"
           dpr={[1, 1.5]}
@@ -774,16 +849,48 @@ export default function Hero() {
               <Machine2Button2 />
               <Machine2Button3 />
             </group>
-            <CameraRig targetRef={focusRef} />
+            <CameraRig targetRef={focusRef} mode={mode} />
             <Environment preset="apartment" environmentIntensity={0.65} />
           </Suspense>
+          <ModeSync mode={mode} />
         </Canvas>
       </div>
 
-      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-between p-8 text-white">
-        <h1 className="text-5xl font-bold tracking-tight md:text-8xl">COFFEE</h1>
+      {/* UI mode diam: judul, tombol, dan teks scroll */}
+      <div
+        aria-hidden={isMove}
+        className={`pointer-events-none absolute inset-0 flex flex-col items-center justify-between p-8 text-white transition-opacity duration-500 ${
+          isMove ? 'opacity-0' : 'opacity-100'
+        }`}
+      >
+        <div className="flex flex-col items-center gap-6">
+          <h1 className="text-5xl font-bold tracking-tight md:text-8xl">COFFEE</h1>
+          <button
+            type="button"
+            onClick={() => setMode('move')}
+            tabIndex={isMove ? -1 : 0}
+            className={`rounded-full bg-neutral-900/85 px-6 py-2.5 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900 ${
+              isMove ? 'pointer-events-none' : 'pointer-events-auto'
+            }`}
+          >
+            Mulai bermain
+          </button>
+        </div>
         <p className="text-sm text-neutral-400">Scroll ke bawah ↓</p>
       </div>
+
+      {/* tombol kembali (kanan atas), hanya tampil di mode gerak */}
+      <button
+        type="button"
+        onClick={() => setMode('idle')}
+        aria-label="Kembali ke mode diam"
+        tabIndex={isMove ? 0 : -1}
+        className={`absolute right-6 top-6 rounded-full bg-neutral-900/85 px-5 py-2.5 text-sm font-medium text-white backdrop-blur transition-opacity duration-500 hover:bg-neutral-900 ${
+          isMove ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        ← Kembali
+      </button>
     </section>
   )
 }
