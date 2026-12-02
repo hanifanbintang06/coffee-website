@@ -8,12 +8,12 @@ const BG_URL = `${import.meta.env.BASE_URL}models/background-v1.glb`
 const TABLE_URL = `${import.meta.env.BASE_URL}models/meja-v1.glb`
 const MACHINE_URL = `${import.meta.env.BASE_URL}models/mesin/mesin-v1.glb`
 
-const DEBUG_TABLE = true
+const DEBUG_TABLE = false
 const WOOD_MESH_NAME = ''
 
 const FRONT = new THREE.Vector3(0, 0.1, 1)
 const FIT_MARGIN = 1
-const CAMERA_LIFT = 0.65
+const CAMERA_LIFT = 0.6
 
 const WOOD = {
   light: '#F5C46E',
@@ -21,7 +21,7 @@ const WOOD = {
   along: 10,
   across: 70,
   gain: 0.733,
-  octaves: 3,
+  octaves: 2,
   contrast: 1.4,
   bias: -0.06,
 }
@@ -128,6 +128,7 @@ function Background() {
 function Table() {
   const { scene } = useGLTF(TABLE_URL)
   const woodMaterial = useMemo(() => createWoodMaterial(), [])
+  const invalidate = useThree((s) => s.invalidate)   // BARU
 
   useEffect(() => {
     scene.updateWorldMatrix(true, true)
@@ -195,7 +196,8 @@ function Table() {
         `[Table] kayu dipasang ke: ${targets.map((t) => t.name).join(', ')} (cara: ${cara})`
       )
     }
-  }, [scene, woodMaterial])
+    invalidate()                                   
+  }, [scene, woodMaterial, invalidate])
 
   useEffect(() => {
     return () => {
@@ -214,6 +216,7 @@ function Machine() {
 function CameraRig({ targetRef }) {
   const camera = useThree((s) => s.camera)
   const size = useThree((s) => s.size)
+  const invalidate = useThree((s) => s.invalidate)   // BARU
 
   useEffect(() => {
     const group = targetRef.current
@@ -248,7 +251,8 @@ function CameraRig({ targetRef }) {
     camera.far = dist * 1000
     camera.lookAt(target)
     camera.updateProjectionMatrix()
-  }, [camera, size, targetRef])
+    invalidate()
+  }, [camera, size, targetRef, invalidate])
 
   return null
 }
@@ -256,36 +260,28 @@ function CameraRig({ targetRef }) {
 useGLTF.preload(MODEL_URL)
 useGLTF.preload(BG_URL)
 useGLTF.preload(TABLE_URL)
+useGLTF.preload(MACHINE_URL)
 
 export default function Hero() {
   const focusRef = useRef(null)
 
   return (
-    <section id="hero" className="relative h-dvh w-full overflow-hidden bg-neutral-950">
+    <section id="hero" className="relative h-svh w-full overflow-hidden bg-neutral-950">
       <div className="absolute inset-0">
         <Canvas
-          shadows
+          frameloop="demand"
+          dpr={[1, 1.5]}
           camera={{ position: [0, 2, 6], fov: 45 }}
-          dpr={[1, 2]}
-          gl={{ toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 0.75 }}
+          gl={{
+            antialias: false,
+            powerPreference: 'high-performance',
+            toneMapping: THREE.ACESFilmicToneMapping,
+            toneMappingExposure: 0.75,
+          }}
         >
           <ambientLight intensity={0.45} color="#fff6ea" />
 
-          <directionalLight
-            position={[4.5, 6, 5]}
-            intensity={2.2}
-            color="#fff1dc"
-            castShadow
-            shadow-mapSize={[2048, 2048]}
-            shadow-bias={-0.0004}
-            shadow-normalBias={0.02}
-            shadow-camera-near={0.5}
-            shadow-camera-far={25}
-            shadow-camera-left={-6}
-            shadow-camera-right={6}
-            shadow-camera-top={6}
-            shadow-camera-bottom={-6}
-          />
+          <directionalLight position={[4.5, 6, 5]} intensity={2.2} color="#fff1dc" />
 
           <Suspense fallback={null}>
             <Background />
