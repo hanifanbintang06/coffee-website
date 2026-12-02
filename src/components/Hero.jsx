@@ -92,12 +92,13 @@ const easeInOut = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) 
 
 // Interaksi barang (mode bermain)
 const TABLE_BOX = new THREE.Box3() // diisi oleh Table, dipakai untuk membatasi area taruh
+
 const PICK = {
   lift: 0.9, // PC: tinggi angkat = tinggi benda x angka ini
   toward: 0.8, // PC: seberapa maju ke arah kamera (x ukuran benda)
-  mobileDist: 0.5, // HP: jarak dari kamera = (jarak kamera ke benda) x angka ini
-  mobileRight: 0.35, // HP: geser ke kanan (x jarak di atas)
-  mobileDown: 0.3, // HP: geser ke bawah (x jarak di atas)
+  mobileDist: 0.45, // jarak dari kamera (makin kecil = makin dekat dan makin besar di layar)
+  mobileRight: 0.12, // geser ke kanan, sedikit saja
+  mobileDown: 0.1, // geser ke bawah, sedikit saja
   damp: 12, // kehalusan gerak (makin besar makin cepat menempel)
   margin: 0.02, // jarak aman dari tepi meja
   tapMove: 10, // px, geser lebih dari ini dianggap swipe, bukan tap
@@ -205,6 +206,9 @@ function createGlassMaterial() {
     envMapIntensity: 1,
   })
 }
+
+const FORCE_TOUCH_TEST = false // true = paksa perilaku HP di PC untuk uji coba
+const IS_TOUCH = LOW_END || FORCE_TOUCH_TEST
 
 const ALL_MESHES = () => true
 
@@ -524,17 +528,18 @@ function Pickable({ url, mode, resetKey }) {
     let tiltAngle = 0
 
     if (held.current) {
-      if (LOW_END) {
-        // HP: menempel di dekat kamera, agak ke kanan-bawah
+      if (IS_TOUCH) {
+        // HP: posisi tetap di depan kamera, sedikit ke kanan-bawah
         const dist = camera.position.distanceTo(i.center) * PICK.mobileDist
         camera.getWorldDirection(tmp.v)
-        tmp.r.crossVectors(tmp.v, camera.up).normalize()
-        const t = camera.position
-          .clone()
+        tmp.r.crossVectors(tmp.v, UP).normalize() // kanan kamera
+        tmp.axis.crossVectors(tmp.r, tmp.v).normalize() // atas kamera
+        tmp.t
+          .copy(camera.position)
           .addScaledVector(tmp.v, dist)
           .addScaledVector(tmp.r, dist * PICK.mobileRight)
-          .addScaledVector(camera.up, -dist * PICK.mobileDown)
-        goal.current.set(t.x - i.center.x, t.y - i.center.y, t.z - i.center.z)
+          .addScaledVector(tmp.axis, -dist * PICK.mobileDown)
+        goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
       } else {
         // PC: orbit di bola sekitar kamera, jarak tetap
         raycaster.setFromCamera(pointer.current, camera)
