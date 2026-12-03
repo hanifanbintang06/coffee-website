@@ -232,7 +232,9 @@ const MILK_ANIM = {
   ),
 }
 
-let uiState = { held: false, inspecting: false, jar: null, busy: false }
+let uiState = { held: false, inspecting: false, jar: null, busy: false, menu: null, focus: null }
+// menu: { anchor: Vector3, actions: [{ label, run }] } ; focus: Vector3 titik zoom
+
 // jar: null (bukan toples) atau { lidOn, view } milik toples yang sedang dipegang
 const uiListeners = new Set()
 function setUI(patch) {
@@ -251,6 +253,129 @@ function useUI() {
     () => uiState
   )
 }
+
+// [benda dipegang][benda target]. Tambah interaksi baru cukup di sini
+const INTERACTIONS = {
+  mug2: {
+    scales: {
+      place: 'Letakan',
+      take: 'Ambil gelas',
+      offsetZ: -0.15, // x kedalaman timbangan; negatif = mundur menjauhi kamera
+      offsetY: 0,     // x tinggi gelas; positif = lebih naik
+    },
+  },
+}
+
+const FOCUS = {
+  dist: 0.5,
+  rise: 0.5,       // pakai nilaimu sekarang
+  damp: 5,
+  holdScale: 0.6, // jarak benda di tangan saat zoom; makin kecil = makin dekat ke kamera
+}
+
+const ITEMS = new Map() // id -> aksi benda
+const PLACED = new Map() // idTarget -> idBendaDiAtasnya
+const MENU_EL = { current: null }
+
+const POUR = {
+  host: 'scales',
+  guest: 'mug2',
+  holdMs: 200,     // tahan selama ini baru menuang
+  tiltDeg: 105,    // kemiringan toples
+  side: 0.15,      // posisi mulut toples ke kanan, x lebar mug
+  height: 0.7,     // tinggi mulut toples di atas mug, x tinggi mug
+  damp: 6,         // kecepatan toples naik
+  gramsPerSec: 5,  // kecepatan angka bertambah
+  stream: 14,      // jumlah biji di aliran
+  fallSpeed: 1.8,  // kecepatan jatuh
+}
+const MUG_BEANS = {
+  max: 40,          // jumlah biji maksimal di mug
+  gramsPerBean: 1,  // tiap sekian gram muncul 1 biji
+  size: 0.18,       // x diameter dalam mug
+  wall: 0.12,
+  floor: 0.25,      // tinggi dasar tumpukan, naikkan kalau biji tidak terlihat
+}
+const TILT_AXIS = new THREE.Vector3(0, 0, 1)
+
+const POUR_STATE = {
+  jarId: null, // toples yang sedang menuang
+  ready: false, // toples sudah sampai di posisi tuang
+  grams: 0,
+  beanSize: 0,
+  mug: null, // { center, size, min, max }
+  from: new THREE.Vector3(),
+  to: new THREE.Vector3(),
+}
+
+function stopPour() {
+  POUR_STATE.jarId = null
+  POUR_STATE.ready = false
+}
+
+const hostOf = (id) =>
+  PLACED.has(id) ? id : [...PLACED].find(([, guest]) => guest === id)?.[0]
+
+function openPlaceMenu(guestId, hostId) {
+  const rule = INTERACTIONS[guestId][hostId]
+  setUI({
+    menu: {
+      anchor: ITEMS.get(hostId).top(),
+      actions: [
+        {
+          label: rule.place,
+          run: () => {
+            ITEMS.get(guestId).placeOn(ITEMS.get(hostId), rule)
+            PLACED.set(hostId, guestId)
+          },
+        },
+      ],
+    },
+  })
+}
+
+function openPlacedMenu(hostId, holding = false) {
+  const guestId = PLACED.get(hostId)
+  const rule = INTERACTIONS[guestId][hostId]
+  const actions = [
+    {
+      label: 'Lihat',
+      run: () => {
+        const box = new THREE.Box3().setFromObject(ITEMS.get(hostId).group())
+        box.expandByObject(ITEMS.get(guestId).group())
+        setUI({ menu: null, focus: box.getCenter(new THREE.Vector3()) })
+      },
+    },
+  ]
+  if (!holding) {
+    actions.push({
+      label: rule.take,
+      run: (e) => {
+        PLACED.delete(hostId)
+        setUI({ menu: null })
+        ITEMS.get(guestId).pickUp(e.clientX, e.clientY)
+      },
+    })
+  }
+  setUI({ menu: { anchor: ITEMS.get(hostId).top(), actions } })
+}
+
+function MenuAnchor() {
+  const camera = useThree((s) => s.camera)
+  const size = useThree((s) => s.size)
+  const v = useMemo(() => new THREE.Vector3(), [])
+
+  useFrame(() => {
+    const el = MENU_EL.current
+    const menu = uiState.menu
+    if (!el || !menu) return
+    camera.updateMatrixWorld()
+    v.copy(menu.anchor).project(camera)
+    el.style.transform = `translate(${((v.x + 1) / 2) * size.width}px, ${((1 - v.y) / 2) * size.height}px)`
+  })
+  return null
+}
+
 const INSPECT = { planeDist: 0 } // jarak bidang redup dari kamera, diisi barang yang dilihat
 
 function InspectDim() {
@@ -544,6 +669,7 @@ function buildBeans(jar, model, seed) {
   }
   group.userData.setOpen(false)
   console.log(`[biji] ${items.length} biji (${sideCount} di dinding)`)
+  group.userData.beanSize = bean
   return group
 }
 
@@ -754,7 +880,8 @@ function Pickable({ url, dots, dotsOpts, ...rest }) {
   return <PickableCore scenes={scenes} {...rest} />
 }
 
-function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mode, resetKey }) {
+function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonScene, animCfg, mode, resetKey }) {
+  const bodyInfo = useRef(null) // ukuran badan toples saja
   const group = useRef(null)
   const camera = useThree((s) => s.camera)
   const gl = useThree((s) => s.gl)
@@ -913,6 +1040,7 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
       }
     }
     info.current = measure(scenes)
+    bodyInfo.current = measure([scenes[0]])
     lidInfo.current = lidScenes ? measure(lidScenes) : null
   }, [scenes, lidScenes])
 
@@ -925,6 +1053,7 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
 
   // taruh di meja di (x, z) dunia, dibatasi area meja dan rintangan
   const dropTo = (x, z) => {
+    if (POUR_STATE.jarId === itemId) stopPour()
     const i = info.current
     if (!i) return
     const area = TABLE_FULL.isEmpty() ? TABLE_BOX : TABLE_FULL
@@ -943,9 +1072,100 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
     held.current = false
     view.current = 'jar'
     JAR_ACTIONS.current = null
-    setUI({ held: false, inspecting: false, jar: null })
+    setUI({ held: false, inspecting: false, jar: null, menu: null })
     invalidate()
   }
+
+  const pickUp = (ndc) => {
+    pointer.current.copy(ndc)
+    held.current = true
+    spin.current.yaw = 0
+    spin.current.pitch = 0
+    view.current = 'jar'
+    if (info.current) {
+      holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
+    }
+    pickedAt.current = performance.now()
+    document.body.style.cursor = ''
+    JAR_ACTIONS.current = lidScenes ? jarActions : null
+    setUI({
+      held: true,
+      inspecting: false,
+      jar: lidScenes ? { lidOn: lidOn.current, view: 'jar' } : null,
+    })
+    invalidate()
+  }
+
+  // titik tengah permukaan atas benda ini
+  const top = () => {
+    const box = new THREE.Box3().setFromObject(group.current)
+    const c = box.getCenter(new THREE.Vector3())
+    raycaster.set(new THREE.Vector3(c.x, box.max.y + 1, c.z), DOWN)
+    const hit = raycaster.intersectObject(group.current, true)[0]
+    return new THREE.Vector3(c.x, hit ? hit.point.y : box.max.y, c.z)
+  }
+
+  const placeOn = (host, { offsetZ = 0, offsetY = 0 } = {}) => {
+    const i = info.current
+    const p = host.top()
+    const hostSize = new THREE.Box3().setFromObject(host.group()).getSize(new THREE.Vector3())
+    p.z += hostSize.z * offsetZ
+    p.y += i.size.y * offsetY
+    goal.current.set(p.x - i.center.x, p.y - i.restY, p.z - i.center.z)
+    held.current = false
+    dropAt.current = performance.now()
+    JAR_ACTIONS.current = null
+    setUI({ held: false, inspecting: false, jar: null, menu: null })
+    invalidate()
+  }
+
+  const findTarget = () => {
+    raycaster.setFromCamera(pointer.current, camera)
+    return Object.keys(INTERACTIONS[itemId] ?? {}).find(
+      (id) =>
+        !PLACED.has(id) &&
+        ITEMS.has(id) &&
+        raycaster.intersectObject(ITEMS.get(id).group(), true).length > 0
+    )
+  }
+
+  // target yang sudah terisi (timbangan atau gelasnya) di bawah kursor
+  const findOccupied = () => {
+    raycaster.setFromCamera(pointer.current, camera)
+    return [...PLACED].find((pair) =>
+      pair.some(
+        (id) => ITEMS.has(id) && raycaster.intersectObject(ITEMS.get(id).group(), true).length > 0
+      )
+    )?.[0]
+  }
+
+  const startPour = () => {
+    const mug = ITEMS.get(POUR.guest)?.group()
+    if (!mug) return
+    const box = new THREE.Box3().setFromObject(mug)
+    const size = box.getSize(new THREE.Vector3())
+    const c = box.getCenter(new THREE.Vector3())
+    POUR_STATE.from.set(c.x + size.x * POUR.side, box.max.y + size.y * POUR.height, c.z)
+    POUR_STATE.to.set(c.x, box.min.y + size.y * 0.4, c.z)
+    POUR_STATE.beanSize = scenes.find((s) => s.userData.beanSize)?.userData.beanSize ?? size.x * 0.15
+    POUR_STATE.jarId = itemId
+    setUI({ menu: null })
+    invalidate()
+  }
+
+  useEffect(() => {
+    if (!itemId) return
+    ITEMS.set(itemId, {
+      group: () => group.current,
+      top,
+      placeOn,
+      pickUp: (x, y) => {
+        setPointer(x, y)
+        pickUp(pointer.current)
+      },
+    })
+    return () => ITEMS.delete(itemId)
+  })
 
   const setPointer = (clientX, clientY) => {
     const r = gl.domElement.getBoundingClientRect()
@@ -971,9 +1191,12 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
     lidOn.current = true
     view.current = 'jar'
     JAR_ACTIONS.current = null
-    setUI({ held: false, inspecting: false, jar: null })
+    PLACED.clear()
+    setUI({ held: false, inspecting: false, jar: null, menu: null, focus: null })
     goal.current.set(0, 0, 0)
     invalidate()
+    stopPour()
+    POUR_STATE.grams = 0
   }, [resetKey, invalidate])
 
   useEffect(() => () => stopLidAnim(), [])
@@ -982,8 +1205,47 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
     const el = gl.domElement
     let down = null
 
+    let pourTimer = null
+    let didPour = false
+    let pourStart = null
+
+    const pDown = (e) => {
+      didPour = false
+      if (!canPour || e.button !== 0 || !held.current || lidOn.current) return
+      if (uiState.inspecting || uiState.busy) return
+      if (PLACED.get(POUR.host) !== POUR.guest) return
+      setPointer(e.clientX, e.clientY)
+      if (findOccupied() !== POUR.host) return
+      pourStart = { x: e.clientX, y: e.clientY }
+      pourTimer = setTimeout(() => {
+        didPour = true
+        startPour()
+      }, POUR.holdMs)
+    }
+    const pMove = (e) => {
+      if (!pourStart || didPour) return
+      if (Math.hypot(e.clientX - pourStart.x, e.clientY - pourStart.y) > PICK.tapMove * 2) {
+        clearTimeout(pourTimer)
+      }
+    }
+    const pUp = () => {
+      clearTimeout(pourTimer)
+      pourStart = null
+      if (itemId && POUR_STATE.jarId === itemId) {
+        stopPour()
+        invalidate()
+      }
+    }
+    const noMenu = (e) => e.preventDefault() // cegah menu tahan-lama di HP
+
+    el.addEventListener('pointerdown', pDown)
+    el.addEventListener('contextmenu', noMenu)
+    window.addEventListener('pointermove', pMove)
+    window.addEventListener('pointerup', pUp)
+    window.addEventListener('pointercancel', pUp)
+
     const onMove = (e) => {
-      if (e.pointerType !== 'mouse' || !held.current) return
+      if (e.pointerType !== 'mouse' || !held.current) return // "|| uiState.menu" dihapus
       setPointer(e.clientX, e.clientY)
       invalidate()
     }
@@ -991,15 +1253,20 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
       down = { x: e.clientX, y: e.clientY }
     }
     const onClick = (e) => {
-      if (uiState.inspecting) return
+      if (didPour) return // klik setelah menuang diabaikan
+      if (uiState.inspecting || uiState.focus) return // saat zoom, klik tidak menaruh
       if (!held.current || performance.now() - pickedAt.current < 250) return
       if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > PICK.tapMove) return
+      if (uiState.menu) return setUI({ menu: null })
       setPointer(e.clientX, e.clientY)
+      const occupied = findOccupied()
+      if (occupied) return openPlacedMenu(occupied, true)
+      const target = findTarget()
+      if (target) return openPlaceMenu(itemId, target)
       const i = info.current
       if (!i) return
       const p = hitPlane(TABLE_BOX.isEmpty() ? i.restY : TABLE_BOX.max.y)
-      if (!p) return
-      dropTo(p.x, p.z)
+      if (p) dropTo(p.x, p.z)
     }
 
     let spinDrag = null
@@ -1034,6 +1301,12 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
       window.removeEventListener('pointermove', onMove)
       el.removeEventListener('pointerdown', onDown)
       el.removeEventListener('click', onClick)
+      pUp()
+      el.removeEventListener('pointerdown', pDown)
+      el.removeEventListener('contextmenu', noMenu)
+      window.removeEventListener('pointermove', pMove)
+      window.removeEventListener('pointerup', pUp)
+      window.removeEventListener('pointercancel', pUp)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gl, camera, invalidate])
@@ -1067,7 +1340,8 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
         INSPECT.planeDist = dist + radius * 1.2
       } else if (IS_TOUCH) {
         // HP: posisi tetap di depan kamera, sedikit ke kanan-bawah
-        const dist = camera.position.distanceTo(i.center) * PICK.mobileDist
+        const near = uiState.focus ? FOCUS.holdScale : 1
+        const dist = camera.position.distanceTo(i.center) * PICK.mobileDist * near
         camera.getWorldDirection(tmp.v)
         tmp.r.crossVectors(tmp.v, UP).normalize() // kanan kamera
         tmp.axis.crossVectors(tmp.r, tmp.v).normalize() // atas kamera
@@ -1078,12 +1352,14 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
           .addScaledVector(tmp.axis, -dist * PICK.mobileDown)
         goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
       } else {
-        // PC: orbit di bola sekitar kamera, jarak tetap
+        // PC: orbit di bola sekitar kamera
+        const near = uiState.focus ? FOCUS.holdScale : 1
         raycaster.setFromCamera(pointer.current, camera)
         const dir = raycaster.ray.direction
-        tmp.t.copy(camera.position).addScaledVector(dir, holdDist.current)
+        tmp.t.copy(camera.position).addScaledVector(dir, holdDist.current * near)
 
-        const big = Math.max(i.size.x, i.size.y, i.size.z)
+        // geseran ikut diskalakan supaya posisinya di layar tetap sama
+        const big = Math.max(i.size.x, i.size.y, i.size.z) * near
         tmp.r.setFromMatrixColumn(camera.matrixWorld, 0).normalize()
         tmp.axis.setFromMatrixColumn(camera.matrixWorld, 1).normalize()
         tmp.t
@@ -1105,6 +1381,21 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
       tmp.qp.setFromAxisAngle(tmp.axis, spin.current.pitch)
       tmp.qt.premultiply(tmp.qp)
     }
+
+    // pose menuang: menimpa posisi dan rotasi pegang
+    const pouring = !!itemId && POUR_STATE.jarId === itemId && held.current
+    if (pouring && bodyInfo.current) {
+      const b = bodyInfo.current
+      tmp.qt.setFromAxisAngle(TILT_AXIS, THREE.MathUtils.degToRad(POUR.tiltDeg))
+      // bibir toples relatif terhadap pusat putaran
+      tmp.t
+        .set(b.center.x - b.size.x / 2, b.center.y + b.size.y / 2, b.center.z)
+        .sub(base.center)
+        .applyQuaternion(tmp.qt)
+      goal.current.copy(POUR_STATE.from).sub(tmp.t).sub(base.center)
+    }
+    const damp = pouring ? POUR.damp : PICK.damp
+
     const k = 1 - Math.exp(-PICK.damp * d)
     quat.current.slerp(tmp.qt, k)
 
@@ -1116,6 +1407,12 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
     g.quaternion.copy(quat.current)
     tmp.c.copy(i.center).applyQuaternion(quat.current)
     g.position.copy(i.center).add(cur.current).sub(tmp.c)
+
+    if (pouring) {
+      POUR_STATE.ready =
+        cur.current.distanceTo(goal.current) < bodyInfo.current.size.y * 0.08 &&
+        quat.current.angleTo(tmp.qt) < 0.15
+    }
 
     if (
       cur.current.distanceTo(goal.current) > 1e-4 ||
@@ -1136,27 +1433,13 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
       }}
       onClick={(e) => {
         if (performance.now() - dropAt.current < 300) return
-        if (uiState.held) return
+        if (uiState.held || uiState.focus) return
         if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
         e.stopPropagation()
-        pointer.current.copy(e.pointer)
-        held.current = true
-        spin.current.yaw = 0
-        spin.current.pitch = 0
-        view.current = 'jar'
-        if (info.current) {
-          holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
-        }
-        pickedAt.current = performance.now()
-        document.body.style.cursor = ''
-
-        JAR_ACTIONS.current = lidScenes ? jarActions : null
-        setUI({
-          held: true,
-          inspecting: false,
-          jar: lidScenes ? { lidOn: lidOn.current, view: 'jar' } : null,
-        })
-        invalidate()
+        if (uiState.menu) return setUI({ menu: null })
+        const hostId = hostOf(itemId)
+        if (hostId) return openPlacedMenu(hostId)
+        pickUp(e.pointer)
       }}
     >
       {scenes.map((s) => (
@@ -1174,12 +1457,174 @@ function Mug(props) {
   return <Pickable url={MUG_URL} {...props} />
 }
 
-function Mug2(props) {
-  return <Pickable url={MUG2_URL} {...props} />
+const SCALES_DISPLAY = {
+  face: 'atas',     // 'atas' = permukaan atas, 'depan' = sisi tegak depan
+  width: 0.34,      // x lebar timbangan
+  padX: 0.1,        // jarak dari tepi kiri, x lebar timbangan
+  padZ: 0.07,       // jarak dari tepi depan (khusus 'atas'), x kedalaman
+  color: '#ffffff',
+}
+
+function buildScalesDisplay(scales) {
+  const canvas = document.createElement('canvas')
+  canvas.width = 256
+  canvas.height = 112
+  const ctx = canvas.getContext('2d')
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.anisotropy = 4
+
+  const setText = (text) => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.fillStyle = SCALES_DISPLAY.color
+    ctx.font = 'bold 96px "Courier New", monospace'
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(text, 4, canvas.height / 2)
+    texture.needsUpdate = true
+  }
+  setText('000')
+
+  scales.updateWorldMatrix(true, true)
+  const box = new THREE.Box3().setFromObject(scales)
+  const size = box.getSize(new THREE.Vector3())
+  const ratio = canvas.height / canvas.width
+  const onTop = SCALES_DISPLAY.face === 'atas'
+
+  let w = size.x * SCALES_DISPLAY.width
+  if (!onTop) w = Math.min(w, (size.y * 0.6) / ratio) // muat di sisi depan
+  const h = w * ratio
+
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false, toneMapped: false })
+  )
+  const x = box.min.x + size.x * SCALES_DISPLAY.padX + w / 2
+
+  if (onTop) {
+    const z = box.max.z - size.z * SCALES_DISPLAY.padZ - h / 2
+    const ray = new THREE.Raycaster(new THREE.Vector3(x, box.max.y + 1, z), DOWN)
+    const hit = ray.intersectObject(scales, true)[0]
+    mesh.rotation.x = -Math.PI / 2
+    mesh.position.set(x, (hit ? hit.point.y : box.max.y) + size.y * 0.02, z)
+  } else {
+    mesh.position.set(x, box.min.y + size.y / 2, box.max.z + size.z * 0.003)
+  }
+
+  mesh.raycast = () => {} // klik tembus ke timbangan
+  mesh.visible = false
+  mesh.userData.setText = setText // untuk mengubah angka nanti
+  return mesh
+}
+
+function PourStream() {
+  const { scene } = useGLTF(COFFEE_URL)
+  const invalidate = useThree((s) => s.invalidate)
+  const time = useRef(0)
+  const dummy = useMemo(() => new THREE.Object3D(), [])
+  const mesh = useMemo(() => {
+    const model = getBeanModel(scene)
+    const m = new THREE.InstancedMesh(model.geometry, model.materials, POUR.stream)
+    const white = new THREE.Color(1, 1, 1)
+    for (let i = 0; i < POUR.stream; i++) m.setColorAt(i, white)
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+    m.raycast = NO_RAYCAST
+    m.frustumCulled = false
+    m.visible = false
+    return m
+  }, [scene])
+
+  useFrame((_, delta) => {
+    mesh.visible = POUR_STATE.ready
+    if (!POUR_STATE.ready) return
+    const d = Math.min(delta, 0.05)
+    time.current += d
+    POUR_STATE.grams = Math.min(999, POUR_STATE.grams + d * POUR.gramsPerSec)
+
+    const { from, to, beanSize } = POUR_STATE
+    for (let i = 0; i < POUR.stream; i++) {
+      const t = (time.current * POUR.fallSpeed + i / POUR.stream) % 1
+      dummy.position.lerpVectors(from, to, t)
+      dummy.position.y = from.y + (to.y - from.y) * t * t // makin cepat saat jatuh
+      dummy.position.x += Math.sin(i * 12.9) * beanSize * 0.3
+      dummy.position.z += Math.cos(i * 7.3) * beanSize * 0.3
+      dummy.rotation.set(t * 6 + i, i * 2, t * 4)
+      dummy.scale.setScalar(beanSize)
+      dummy.updateMatrix()
+      mesh.setMatrixAt(i, dummy.matrix)
+    }
+    mesh.instanceMatrix.needsUpdate = true
+    invalidate()
+  })
+
+  return <primitive object={mesh} />
+}
+
+function buildMugBeans(mug, model) {
+  mug.updateWorldMatrix(true, true)
+  const box = new THREE.Box3().setFromObject(mug)
+  const size = box.getSize(new THREE.Vector3())
+  const c = box.getCenter(new THREE.Vector3())
+  const R = (Math.min(size.x, size.z) / 2) * (1 - MUG_BEANS.wall)
+  const bean = 2 * R * MUG_BEANS.size
+  const rand = seededRandom(3)
+
+  // susun dari bawah ke atas, urutan dalam satu lapis diacak
+  const items = []
+  const r = R - bean * 0.5
+  for (let y = box.min.y + size.y * MUG_BEANS.floor; items.length < MUG_BEANS.max; y += bean * 0.55) {
+    const layer = []
+    for (let x = -r; x <= r; x += bean * 0.8) {
+      for (let z = -r; z <= r; z += bean * 0.8) {
+        if (Math.hypot(x, z) <= r) layer.push({ p: [c.x + x, y, c.z + z], order: rand() })
+      }
+    }
+    if (!layer.length) break
+    items.push(...layer.sort((a, b) => a.order - b.order))
+  }
+
+  const mesh = new THREE.InstancedMesh(model.geometry, model.materials, MUG_BEANS.max)
+  const dummy = new THREE.Object3D()
+  const color = new THREE.Color()
+  items.slice(0, MUG_BEANS.max).forEach(({ p }, i) => {
+    dummy.position.set(...p)
+    dummy.rotation.set(rand() * 6, rand() * 6, rand() * 6)
+    dummy.scale.setScalar(bean)
+    dummy.updateMatrix()
+    mesh.setMatrixAt(i, dummy.matrix)
+    mesh.setColorAt(i, color.setScalar(0.85 + rand() * 0.15))
+  })
+  mesh.computeBoundingBox()
+  mesh.computeBoundingSphere()
+  mesh.raycast = NO_RAYCAST
+  mesh.count = 0
+  return mesh
 }
 
 function Scales(props) {
-  return <Pickable url={SCALES_URL} {...props} />
+  const { scene } = useGLTF(SCALES_URL)
+  const display = useMemo(() => buildScalesDisplay(scene), [scene])
+  const scenes = useMemo(() => [scene, display], [scene, display])
+
+  useFrame(() => {
+    display.visible = PLACED.has('scales')
+    const text = String(Math.floor(POUR_STATE.grams)).padStart(3, '0')
+    if (display.userData.text !== text) {
+      display.userData.text = text
+      display.userData.setText(text)
+    }
+  })
+
+  useEffect(
+    () => () => {
+      display.geometry.dispose()
+      display.material.map.dispose()
+      display.material.dispose()
+    },
+    [display]
+  )
+
+  return <PickableCore scenes={scenes} {...props} />
 }
 
 function Distribution(props) {
@@ -1196,6 +1641,19 @@ function Weiss(props) {
 
 function MilkCup(props) {
   return <Pickable url={MILKCUP_URL} {...props} />
+}
+
+function Mug2(props) {
+  const { scene } = useGLTF(MUG2_URL)
+  const coffee = useGLTF(COFFEE_URL).scene
+  const beans = useMemo(() => buildMugBeans(scene, getBeanModel(coffee)), [scene, coffee])
+  const scenes = useMemo(() => [scene, beans], [scene, beans])
+
+  useFrame(() => {
+    beans.count = Math.min(MUG_BEANS.max, Math.floor(POUR_STATE.grams / MUG_BEANS.gramsPerBean))
+  })
+
+  return <PickableCore scenes={scenes} {...props} />
 }
 
 function Model(props) {
@@ -1217,6 +1675,7 @@ function JarPickable(props) {
   const lidScenes = useMemo(() => [lid, vacum, button], [lid, vacum, button])
   return (
     <PickableCore
+      canPour
       scenes={scenes}
       lidScenes={lidScenes}
       vacumScene={vacum}
@@ -1267,6 +1726,7 @@ function JarSet(props) {
 
   return (
     <PickableCore
+      canPour
       scenes={scenes}
       lidScenes={lidScenes}
       vacumScene={vacum}
@@ -1502,19 +1962,27 @@ function CameraRig({ targetRef, mode }) {
 
   const tmpTarget = useMemo(() => new THREE.Vector3(), [])
 
+  const tmpPos = useMemo(() => new THREE.Vector3(), [])
+  const focusAt = useRef(new THREE.Vector3())
+  const focusK = useRef(0)
+
   const applyPose = () => {
     const p = poses.current
     if (!p) return
-    const e = progress.current // sudah di-ease di tween
+    const e = progress.current
+    const f = focusK.current
     camera.position.lerpVectors(p.idle.pos, p.play.pos, e)
     tmpTarget.lerpVectors(p.idle.target, p.play.target, e)
+    if (f > 0) {
+      tmpPos.copy(camera.position).sub(focusAt.current).multiplyScalar(FOCUS.dist).add(focusAt.current)
+      tmpPos.y += camera.position.distanceTo(focusAt.current) * FOCUS.rise
+      camera.position.lerp(tmpPos, f)
+      tmpTarget.lerp(focusAt.current, f)
+    }
     camera.lookAt(tmpTarget)
 
-    // nengok: kamera tidak pindah, hanya arah pandang yang berputar
-    const angle = yaw.current * maxYaw.current * e
-    if (Number.isFinite(angle) && angle !== 0) {
-      camera.rotateOnWorldAxis(UP, -angle)
-    }
+    const angle = yaw.current * maxYaw.current * e * (1 - f)
+    if (Number.isFinite(angle) && angle !== 0) camera.rotateOnWorldAxis(UP, -angle)
   }
 
   useEffect(() => {
@@ -1603,7 +2071,7 @@ function CameraRig({ targetRef, mode }) {
       if (e.pointerType !== 'mouse') return
       const n = clampN(((e.clientX / window.innerWidth) * 2 - 1) / MOUSE_FULL_AT)
       lastN.current = n
-      if (uiState.inspecting) return
+      if (uiState.inspecting || uiState.focus) return
       if (DEBUG_CAM) console.log('[cam] mouse', modeRef.current, yawReady.current, n.toFixed(2))
       if (modeRef.current !== 'move' || !yawReady.current) return
       inputN.current = n
@@ -1612,7 +2080,7 @@ function CameraRig({ targetRef, mode }) {
 
     let drag = null
     const onDown = (e) => {
-      if (uiState.inspecting) return
+      if (uiState.inspecting || uiState.focus) return
       if (e.pointerType === 'mouse') return
       if (modeRef.current !== 'move' || !yawReady.current) return
       drag = { id: e.pointerId, x: e.clientX, n: inputN.current }
@@ -1673,6 +2141,14 @@ function CameraRig({ targetRef, mode }) {
       yaw.current = inputN.current
       moving = true
     }
+
+    if (uiState.focus) focusAt.current.copy(uiState.focus)
+      const focusGoal = uiState.focus ? 1 : 0
+      if (focusK.current !== focusGoal) {
+        focusK.current = THREE.MathUtils.damp(focusK.current, focusGoal, FOCUS.damp, dt)
+        if (Math.abs(focusK.current - focusGoal) < 0.001) focusK.current = focusGoal
+        moving = true
+      }
 
     if (moving) {
       applyPose()
@@ -1740,6 +2216,10 @@ export default function Hero() {
   const [resetKey, setResetKey] = useState(0)
   const ui = useUI()
 
+  useEffect(() => {
+    if (!isMove) setUI({ menu: null, focus: null })
+  }, [isMove])
+
   // kunci scroll halaman selama mode gerak
   useEffect(() => {
     if (!isMove) return
@@ -1764,6 +2244,9 @@ export default function Hero() {
             toneMapping: THREE.ACESFilmicToneMapping,
             toneMappingExposure: 0.6,
           }}
+          onPointerMissed={() => {
+            if (!uiState.held) setUI({ menu: null })
+          }}
         >
           <ambientLight intensity={0.45} color="#fff6ea" />
 
@@ -1775,8 +2258,8 @@ export default function Hero() {
               <Table />
               <Model mode={mode} resetKey={resetKey} />
               <Mug mode={mode} resetKey={resetKey} />
-              <Mug2 mode={mode} resetKey={resetKey} />
-              <Scales mode={mode} resetKey={resetKey} />
+              <Mug2 itemId="mug2" mode={mode} resetKey={resetKey} />
+              <Scales itemId="scales" mode={mode} resetKey={resetKey} />
               <Filter mode={mode} resetKey={resetKey} />
               <MilkCup mode={mode} resetKey={resetKey} />
               <Distribution mode={mode} resetKey={resetKey} />
@@ -1787,8 +2270,9 @@ export default function Hero() {
 
               <TampPickable mode={mode} resetKey={resetKey} />
 
-              <JarPickable mode={mode} resetKey={resetKey} />
-              <JarSet mode={mode} resetKey={resetKey} />
+              <JarPickable itemId="jar1" mode={mode} resetKey={resetKey} />
+              <JarSet itemId="jar2" mode={mode} resetKey={resetKey} />
+              <PourStream />
 
               <Machine />
               <MachinePipe />
@@ -1805,6 +2289,7 @@ export default function Hero() {
               <Machine2Button3 />
             </group>
             <CameraRig targetRef={focusRef} mode={mode} />
+            <MenuAnchor />
             <InspectDim />
             <Environment preset="apartment" environmentIntensity={0.65} />
           </Suspense>
@@ -1862,7 +2347,7 @@ export default function Hero() {
       {/* bawah tengah: Lihat/Kembali + aksi tutup toples */}
 <div
   className={`absolute bottom-8 left-1/2 flex -translate-x-1/2 gap-3 transition-opacity duration-300 ${
-    isMove && ui.held ? 'opacity-100' : 'pointer-events-none opacity-0'
+    isMove && ui.held && !ui.menu && !ui.focus ? 'opacity-100' : 'pointer-events-none opacity-0'
   }`}
 >
   <button
@@ -1912,6 +2397,39 @@ export default function Hero() {
         ‹
       </button>
     ))}
+    {/* bundaran + tombol interaksi */}
+    <div ref={(el) => (MENU_EL.current = el)} className="absolute left-0 top-0 z-10">
+      {ui.menu && (
+        <>
+          <span className="pointer-events-none absolute h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-lg" />
+          {ui.menu.actions.map((a, idx) => {
+            // sudut dari puncak bundaran; antar tombol berjarak 100 derajat
+            const rad = ((idx - (ui.menu.actions.length - 1) / 2) * 100 * Math.PI) / 180
+            return (
+              <button
+                key={a.label}
+                type="button"
+                onClick={a.run}
+                style={{ left: Math.sin(rad) * 80, top: -Math.cos(rad) * 80 }}
+                className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full bg-neutral-900/85 px-5 py-2.5 text-sm font-medium text-white backdrop-blur hover:bg-neutral-900"
+              >
+                {a.label}
+              </button>
+            )
+          })}
+        </>
+      )}
+    </div>
+
+    {ui.focus && (
+      <button
+        type="button"
+        onClick={() => setUI({ focus: null })}
+        className="absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
+      >
+        ← Kembali
+      </button>
+    )}
     </section>
   )
 }
