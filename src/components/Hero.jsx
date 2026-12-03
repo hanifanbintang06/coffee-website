@@ -410,6 +410,12 @@ const MACHINE_VIEW = {
   machine2: { dist: 0.55, rise: 0 },
 }
 
+const LID2 = { open: false }
+const LID2_HINGE = {
+  angle: 70, // derajat bukaan
+  damp: 6,   // kecepatan buka/tutup
+}
+
 function machineBox(id) {
   const box = new THREE.Box3().setFromObject(MACHINES.get(id))
   const center = box.getCenter(new THREE.Vector3())
@@ -437,6 +443,17 @@ function openMachineMenu(id) {
       },
     })
   })
+
+  if (id === 'machine2') {
+    actions.push({
+      label: LID2.open ? 'Tutup' : 'Buka tutup',
+      run: () => {
+        LID2.open = !LID2.open
+        setUI({ menu: null })
+      },
+    })
+  }
+
   setUI({ menu: { anchor, actions } })
 }
 
@@ -2166,8 +2183,44 @@ function Machine2Funnel2() {
   return <primitive object={scene} />
 }
 
-function Machine2Lid() {
+function Machine2Lid({ resetKey }) {
   const { scene } = useGLTF(MACHINE2_LID_URL)
+  const invalidate = useThree((s) => s.invalidate)
+  const angle = useRef(0)
+  const q = useMemo(() => new THREE.Quaternion(), [])
+
+  // posisi tertutup dan titik engsel, disimpan sekali saja
+  const closed = useMemo(() => {
+    if (!scene.userData.closed) {
+      scene.updateWorldMatrix(true, true)
+      const box = new THREE.Box3().setFromObject(scene)
+      scene.userData.closed = {
+        pos: scene.position.clone(),
+        quat: scene.quaternion.clone(),
+        pivot: new THREE.Vector3(box.min.x, box.min.y, (box.min.z + box.max.z) / 2),
+      }
+    }
+    return scene.userData.closed
+  }, [scene])
+
+  useEffect(() => {
+    LID2.open = false
+    invalidate()
+  }, [resetKey, invalidate])
+
+  useFrame((_, delta) => {
+    const goal = LID2.open ? THREE.MathUtils.degToRad(LID2_HINGE.angle) : 0
+    if (angle.current === goal) return
+    angle.current = THREE.MathUtils.damp(angle.current, goal, LID2_HINGE.damp, Math.min(delta, 0.05))
+    if (Math.abs(angle.current - goal) < 0.001) angle.current = goal
+
+    // putar mengelilingi engsel di tepi kiri
+    q.setFromAxisAngle(TILT_AXIS, angle.current)
+    scene.position.copy(closed.pos).sub(closed.pivot).applyQuaternion(q).add(closed.pivot)
+    scene.quaternion.copy(q).multiply(closed.quat)
+    invalidate()
+  })
+
   return <primitive object={scene} />
 }
 
@@ -2537,7 +2590,7 @@ export default function Hero() {
                 <Machine2 />
                 <Machine2Funnel />
                 <Machine2Funnel2 />
-                <Machine2Lid />
+                <Machine2Lid resetKey={resetKey} />
                 <Machine2Button1 />
                 <Machine2Button2 />
                 <Machine2Button3 />
