@@ -282,12 +282,16 @@ const POUR = {
   guest: 'mug2',
   holdMs: 200,     // tahan selama ini baru menuang
   tiltDeg: 105,    // kemiringan toples
-  side: 0.15,      // posisi mulut toples ke kanan, x lebar mug
+  side: 0.6,      // posisi mulut toples ke kanan, x lebar mug
   height: 0.7,     // tinggi mulut toples di atas mug, x tinggi mug
   damp: 6,         // kecepatan toples naik
   gramsPerSec: 5,  // kecepatan angka bertambah
-  stream: 14,      // jumlah biji di aliran
+  stream: 6,      // jumlah biji di aliran
   fallSpeed: 1.8,  // kecepatan jatuh
+  startIn: 0.3,   // sebelumnya 0.35
+  forward: 0.3,    // seberapa jauh biji maju keluar dari mulut toples, x lebar toples
+  forwardAt: 0.3,  // bagian awal perjalanan (0 sampai 1) yang dipakai untuk maju sebelum jatuh
+  endShift: 0.25,  // geser titik jatuh ke kanan, x lebar mug (0 = tepat di tengah mug)
 }
 const MUG_BEANS = {
   max: 40,          // jumlah biji maksimal di mug
@@ -305,7 +309,9 @@ const POUR_STATE = {
   beanSize: 0,
   mug: null, // { center, size, min, max }
   from: new THREE.Vector3(),
+  start: new THREE.Vector3(), // titik awal aliran biji
   to: new THREE.Vector3(),
+  out: new THREE.Vector3(),   // titik di luar mulut toples, tempat biji mulai jatuh
 }
 
 function stopPour() {
@@ -1146,7 +1152,16 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     const size = box.getSize(new THREE.Vector3())
     const c = box.getCenter(new THREE.Vector3())
     POUR_STATE.from.set(c.x + size.x * POUR.side, box.max.y + size.y * POUR.height, c.z)
-    POUR_STATE.to.set(c.x, box.min.y + size.y * 0.4, c.z)
+    POUR_STATE.to.set(c.x + size.x * POUR.endShift, box.min.y + size.y * 0.4, c.z)
+    const tiltQ = new THREE.Quaternion().setFromAxisAngle(TILT_AXIS, THREE.MathUtils.degToRad(POUR.tiltDeg))
+    const inward = new THREE.Vector3(0, -1, 0).applyQuaternion(tiltQ)
+    POUR_STATE.start
+      .copy(POUR_STATE.from)
+      .addScaledVector(inward, (bodyInfo.current?.size.x ?? size.x) * POUR.startIn)
+          // maju keluar dari mulut = kebalikan arah ke dalam toples
+    POUR_STATE.out
+      .copy(POUR_STATE.from)
+      .addScaledVector(inward, -(bodyInfo.current?.size.x ?? size.x) * POUR.forward)
     POUR_STATE.beanSize = scenes.find((s) => s.userData.beanSize)?.userData.beanSize ?? size.x * 0.15
     POUR_STATE.jarId = itemId
     setUI({ menu: null })
@@ -1541,11 +1556,18 @@ function PourStream() {
     time.current += d
     POUR_STATE.grams = Math.min(999, POUR_STATE.grams + d * POUR.gramsPerSec)
 
-    const { from, to, beanSize } = POUR_STATE
+    const { start: from, to, beanSize } = POUR_STATE
     for (let i = 0; i < POUR.stream; i++) {
       const t = (time.current * POUR.fallSpeed + i / POUR.stream) % 1
-      dummy.position.lerpVectors(from, to, t)
-      dummy.position.y = from.y + (to.y - from.y) * t * t // makin cepat saat jatuh
+            if (t < POUR.forwardAt) {
+        // tahap 1: maju keluar dari mulut toples
+        dummy.position.lerpVectors(POUR_STATE.start, POUR_STATE.out, t / POUR.forwardAt)
+      } else {
+        // tahap 2: jatuh ke mug
+        const v = (t - POUR.forwardAt) / (1 - POUR.forwardAt)
+        dummy.position.lerpVectors(POUR_STATE.out, to, Math.min(1, v * 1.5))
+        dummy.position.y = POUR_STATE.out.y + (to.y - POUR_STATE.out.y) * v * v // makin cepat saat jatuh
+      }
       dummy.position.x += Math.sin(i * 12.9) * beanSize * 0.3
       dummy.position.z += Math.cos(i * 7.3) * beanSize * 0.3
       dummy.rotation.set(t * 6 + i, i * 2, t * 4)
