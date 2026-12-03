@@ -215,6 +215,20 @@ const LID_ANIM = {
   lidRise: 0.8,    // x tinggi tutup
 }
 
+// sudut miring tutup susu dari tegak lurus (derajat)
+// positif = naik ke arah depan, negatif = ke arah belakang
+const MILK_TILT_DEG = 50
+
+const MILK_ANIM = {
+  lidMs: 500,
+  lidRise: 1.2,
+  dir: new THREE.Vector3(
+    0,
+    Math.cos(THREE.MathUtils.degToRad(MILK_TILT_DEG)),
+    Math.sin(THREE.MathUtils.degToRad(MILK_TILT_DEG))
+  ),
+}
+
 let uiState = { held: false, inspecting: false, jar: null, busy: false }
 // jar: null (bukan toples) atau { lidOn, view } milik toples yang sedang dipegang
 const uiListeners = new Set()
@@ -573,7 +587,7 @@ function Pickable({ url, dots, dotsOpts, ...rest }) {
   return <PickableCore scenes={scenes} {...rest} />
 }
 
-function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, mode, resetKey }) {
+function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mode, resetKey }) {
   const group = useRef(null)
   const camera = useThree((s) => s.camera)
   const gl = useThree((s) => s.gl)
@@ -661,7 +675,7 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, mode, resetK
     if (lidAnim.current || !lidOn.current) return
     lidAnim.current = {
       start: performance.now(),
-      parts: lidScenes.map((s) => ({ s, y: s.position.y })), // posisi asli
+      parts: lidScenes.map((s) => ({ s, pos: s.position.clone() })), // posisi asli
     }
     setUI({ busy: true })
     invalidate()
@@ -671,8 +685,8 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, mode, resetK
   const stopLidAnim = () => {
     const a = lidAnim.current
     if (!a) return
-    a.parts.forEach(({ s, y }) => {
-      s.position.y = y
+    a.parts.forEach(({ s, pos }) => {
+      s.position.copy(pos)
     })
     lidAnim.current = null
     setUI({ busy: false })
@@ -681,18 +695,20 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, mode, resetK
   const updateLidAnim = () => {
     const a = lidAnim.current
     if (!a || !lidInfo.current) return
-    const { vacumMs, pauseMs, lidMs, vacumRise, lidRise } = LID_ANIM
+    const { vacumMs, pauseMs, lidMs, vacumRise, lidRise, dir = UP } = { ...LID_ANIM, ...animCfg }
     const t = performance.now() - a.start
+    const delay = vacumScene ? vacumMs + pauseMs : 0 // tanpa vacum, tutup langsung naik
     const k1 = easeInOut(THREE.MathUtils.clamp(t / vacumMs, 0, 1))
-    const k2 = easeInOut(THREE.MathUtils.clamp((t - vacumMs - pauseMs) / lidMs, 0, 1))
+    const k2 = easeInOut(THREE.MathUtils.clamp((t - delay) / lidMs, 0, 1))
     const h = lidInfo.current.size.y
 
-    a.parts.forEach(({ s, y }) => {
-      const first = s === vacumScene
-      s.position.y = y + h * ((first ? vacumRise * k1 : 0) + lidRise * k2)
+    a.parts.forEach(({ s, pos }) => {
+      const first = !!vacumScene && s === vacumScene
+      const dist = h * ((first ? vacumRise * k1 : 0) + lidRise * k2)
+      s.position.copy(pos).addScaledVector(dir, dist)
     })
 
-    if (t >= vacumMs + pauseMs + lidMs) {
+    if (t >= delay + lidMs) {
       stopLidAnim()
       lidOn.current = false
       view.current = 'jar'
@@ -1100,7 +1116,16 @@ function Milk(props) {
   const milklid2 = useGLTF(LID2_MILK_URL).scene
 
   const scenes = useMemo(() => [milk, milklid1, milklid2], [milk, milklid1, milklid2])
-  return <PickableCore scenes={scenes} {...props} />
+  const lidScenes = useMemo(() => [milklid2], [milklid2])
+  return (
+    <PickableCore
+      scenes={scenes}
+      lidScenes={lidScenes}
+      buttonScene={milklid2}
+      animCfg={MILK_ANIM}
+      {...props}
+    />
+  )
 }
 
 function Background() {
