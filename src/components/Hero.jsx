@@ -207,15 +207,22 @@ const PICK = {
   dim: 0.55, // mode lihat: gelap latar (0 sampai 1)
 }
 
-// Status bersama: sedang memegang barang? sedang melihat (inspect)?
-let uiState = { held: false, inspecting: false }
+let uiState = { held: false, inspecting: false, jar: null }
+// jar: null (bukan toples) atau { lidOn, view } milik toples yang sedang dipegang
 const uiListeners = new Set()
 function setUI(patch) {
   const next = { ...uiState, ...patch }
-  if (next.held === uiState.held && next.inspecting === uiState.inspecting) return
+  if (
+    next.held === uiState.held &&
+    next.inspecting === uiState.inspecting &&
+    next.jar === uiState.jar
+  )
+    return
   uiState = next
   uiListeners.forEach((f) => f())
 }
+// aksi milik toples yang sedang dipegang, dipanggil oleh tombol di Hero
+const JAR_ACTIONS = { current: null }
 function useUI() {
   return useSyncExternalStore(
     (cb) => {
@@ -564,24 +571,27 @@ function Pickable({ url, dots, dotsOpts, ...rest }) {
   return <PickableCore scenes={scenes} {...rest} />
 }
 
-function PickableCore({ scenes, mode, resetKey }) {
+function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
   const group = useRef(null)
   const camera = useThree((s) => s.camera)
   const gl = useThree((s) => s.gl)
   const invalidate = useThree((s) => s.invalidate)
 
-  const info = useRef(null) // { center, size, restY } saat posisi awal
+  const info = useRef(null) // { center, size, restY } seluruh barang
+  const lidInfo = useRef(null) // sama, khusus tutup (kalau ada)
   const held = useRef(false)
   const pickedAt = useRef(0)
   const dropAt = useRef(0)
   const pointer = useRef(new THREE.Vector2())
-  const goal = useRef(new THREE.Vector3()) // offset dari posisi awal
-  const cur = useRef(new THREE.Vector3()) // offset posisi yang sedang berjalan (sudah di-damp)
+  const goal = useRef(new THREE.Vector3())
+  const cur = useRef(new THREE.Vector3())
   const quat = useRef(new THREE.Quaternion())
   const holdDist = useRef(1)
   const spin = useRef({ yaw: 0, pitch: 0 })
+  const lidOn = useRef(true) // tutup terpasang?
+  const view = useRef('jar') // 'jar' | 'lid' (hanya bermakna saat tutup dicopot)
   const raycaster = useMemo(() => new THREE.Raycaster(), [])
-    const tmp = useMemo(
+  const tmp = useMemo(
     () => ({
       hit: new THREE.Vector3(),
       plane: new THREE.Plane(),
@@ -596,18 +606,85 @@ function PickableCore({ scenes, mode, resetKey }) {
     []
   )
 
-  useEffect(() => {
-    const box = new THREE.Box3()
-    scenes.forEach((s) => {
-      s.updateWorldMatrix(true, true)
-      box.expandByObject(s)
+  // bagian selain tutup
+  const jarScenes = useMemo(
+    () => (lidScenes ? scenes.filter((s) => !lidScenes.includes(s)) : scenes),
+    [scenes, lidScenes]
+  )
+
+  // tampilkan/sembunyikan toples dan tutup sesuai keadaan
+  const applyVisibility = () => {
+    if (!lidScenes) return
+    const viewingLid =
+      held.current && uiState.inspecting && !lidOn.current && view.current === 'lid'
+    jarScenes.forEach((s) => {
+      s.visible = !viewingLid
     })
-    info.current = {
-      center: box.getCenter(new THREE.Vector3()),
-      size: box.getSize(new THREE.Vector3()),
-      restY: box.min.y,
+    lidScenes.forEach((s) => {
+      s.visible = lidOn.current || viewingLid
+    })
+  }
+
+  const syncJarUI = () => {
+    if (!lidScenes) return
+    setUI({ jar: { lidOn: lidOn.current, view: view.current } })
+  }
+
+  const resetSpin = () => {
+    quat.current.identity()
+    spin.current.yaw = 0
+    spin.current.pitch = 0
+  }
+
+  const jarActions = {
+    removeLid: () => {
+      if (!lidOn.current) return
+      lidOn.current = false
+      view.current = 'jar'
+      syncJarUI()
+      invalidate()
+    },
+    attachLid: () => {
+      if (lidOn.current) return
+      lidOn.current = true
+      view.current = 'jar'
+      resetSpin()
+      syncJarUI()
+      invalidate()
+    },
+    setView: (v) => {
+      if (view.current === v || (v === 'lid' && lidOn.current)) return
+      view.current = v
+      resetSpin()
+      syncJarUI()
+      invalidate()
+    },
+  }
+
+  // menekan tombol kayu pada tutup (animasi menyusul)
+  const onButtonClick = (e) => {
+    if (e.delta > PICK.tapMove) return
+    if (!(held.current && uiState.inspecting && !lidOn.current && view.current === 'lid')) return
+    e.stopPropagation()
+    console.log('[tutup] tombol ditekan') // TODO: animasi tombol/vacum di sini
+  }
+
+  useEffect(() => {
+    const measure = (list) => {
+      const box = new THREE.Box3()
+      list.forEach((s) => {
+        s.updateWorldMatrix(true, true)
+        box.expandByObject(s)
+      })
+      return {
+        center: box.getCenter(new THREE.Vector3()),
+        size: box.getSize(new THREE.Vector3()),
+        restY: box.min.y,
+      }
     }
-  }, [scenes])
+    info.current = measure(scenes)
+    lidInfo.current = lidScenes ? measure(lidScenes) : null
+  }, [scenes, lidScenes])
 
   // titik kursor/tap pada bidang datar setinggi y
   const hitPlane = (y) => {
@@ -616,7 +693,7 @@ function PickableCore({ scenes, mode, resetKey }) {
     return raycaster.ray.intersectPlane(tmp.plane, tmp.hit)
   }
 
-  // taruh di meja di (x, z) dunia, dibatasi area meja
+  // taruh di meja di (x, z) dunia, dibatasi area meja dan rintangan
   const dropTo = (x, z) => {
     const i = info.current
     if (!i) return
@@ -632,16 +709,20 @@ function PickableCore({ scenes, mode, resetKey }) {
     z = pushed.z
     const topY = surfaceY(x, z, i.size.x / 2, i.size.z / 2)
     goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
-    goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
     dropAt.current = performance.now()
-    setUI({ held: false, inspecting: false })
     held.current = false
+    view.current = 'jar'
+    JAR_ACTIONS.current = null
+    setUI({ held: false, inspecting: false, jar: null })
     invalidate()
   }
 
   const setPointer = (clientX, clientY) => {
     const r = gl.domElement.getBoundingClientRect()
-    pointer.current.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1)
+    pointer.current.set(
+      ((clientX - r.left) / r.width) * 2 - 1,
+      -((clientY - r.top) / r.height) * 2 + 1
+    )
   }
 
   // keluar mode bermain saat sedang memegang: taruh di tempat terakhir
@@ -653,10 +734,13 @@ function PickableCore({ scenes, mode, resetKey }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode])
 
-  // reset ke posisi semula
+  // reset ke posisi semula (tutup ikut terpasang lagi)
   useEffect(() => {
     held.current = false
-    setUI({ held: false, inspecting: false })
+    lidOn.current = true
+    view.current = 'jar'
+    JAR_ACTIONS.current = null
+    setUI({ held: false, inspecting: false, jar: null })
     goal.current.set(0, 0, 0)
     invalidate()
   }, [resetKey, invalidate])
@@ -720,13 +804,19 @@ function PickableCore({ scenes, mode, resetKey }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gl, camera, invalidate])
 
-    useFrame((_, delta) => {
+  useFrame((_, delta) => {
     const g = group.current
-    const i = info.current
-    if (!g || !i) return
+    const base = info.current
+    if (!g || !base) return
     const d = Math.min(delta, 0.05)
     let tiltAngle = 0
     const insp = uiState.inspecting && held.current
+
+    // saat melihat tutup, yang dipusatkan dan diputar adalah tutupnya
+    const viewingLid = insp && !!lidScenes && !lidOn.current && view.current === 'lid'
+    const i = viewingLid && lidInfo.current ? lidInfo.current : base
+
+    applyVisibility()
 
     if (held.current) {
       if (insp) {
@@ -734,7 +824,7 @@ function PickableCore({ scenes, mode, resetKey }) {
         const radius = i.size.length() / 2
         const fov = THREE.MathUtils.degToRad(camera.fov)
         const half = Math.tan(fov / 2) * Math.min(1, camera.aspect)
-        const fill = IS_TOUCH ? PICK.inspectFillMobile : PICK.inspectFill
+        const fill = IS_TOUCH ? (PICK.inspectFillMobile ?? PICK.inspectFill) : PICK.inspectFill
         const dist = radius / (half * fill)
         camera.getWorldDirection(tmp.v)
         tmp.t.copy(camera.position).addScaledVector(tmp.v, dist)
@@ -758,17 +848,15 @@ function PickableCore({ scenes, mode, resetKey }) {
         const dir = raycaster.ray.direction
         tmp.t.copy(camera.position).addScaledVector(dir, holdDist.current)
 
-        // geser ke kanan-bawah kursor, mengikuti sumbu kamera
         const big = Math.max(i.size.x, i.size.y, i.size.z)
-        tmp.r.setFromMatrixColumn(camera.matrixWorld, 0).normalize() // kanan kamera
-        tmp.axis.setFromMatrixColumn(camera.matrixWorld, 1).normalize() // atas kamera
+        tmp.r.setFromMatrixColumn(camera.matrixWorld, 0).normalize()
+        tmp.axis.setFromMatrixColumn(camera.matrixWorld, 1).normalize()
         tmp.t
           .addScaledVector(tmp.r, big * PICK.holdRight)
           .addScaledVector(tmp.axis, -big * PICK.holdDown)
 
         goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
 
-        // miring mengikuti sudut naik kursor, relatif terhadap arah ke posisi awal barang
         const restPitch = Math.asin(tmp.v.copy(i.center).sub(camera.position).normalize().y)
         tiltAngle = (Math.asin(dir.y) - restPitch) * PICK.tilt
       }
@@ -803,7 +891,7 @@ function PickableCore({ scenes, mode, resetKey }) {
     }
   })
 
-    return (
+  return (
     <group
       ref={group}
       onPointerOver={() => {
@@ -821,20 +909,28 @@ function PickableCore({ scenes, mode, resetKey }) {
         held.current = true
         spin.current.yaw = 0
         spin.current.pitch = 0
-
-        // jarak angkat = jarak kamera ke barang x PICK.holdDist
+        view.current = 'jar'
         if (info.current) {
           holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
         }
         pickedAt.current = performance.now()
         document.body.style.cursor = ''
 
-        setUI({ held: true, inspecting: false })
+        JAR_ACTIONS.current = lidScenes ? jarActions : null
+        setUI({
+          held: true,
+          inspecting: false,
+          jar: lidScenes ? { lidOn: lidOn.current, view: 'jar' } : null,
+        })
         invalidate()
       }}
     >
       {scenes.map((s) => (
-        <primitive key={s.uuid} object={s} />
+        <primitive
+          key={s.uuid}
+          object={s}
+          onClick={s === buttonScene ? onButtonClick : undefined}
+        />
       ))}
     </group>
   )
@@ -883,7 +979,8 @@ function JarPickable(props) {
   useWood(button)
 
   const scenes = useMemo(() => [jar, lid, vacum, button], [jar, lid, vacum, button])
-  return <PickableCore scenes={scenes} {...props} />
+  const lidScenes = useMemo(() => [lid, vacum, button], [lid, vacum, button])
+  return <PickableCore scenes={scenes} lidScenes={lidScenes} buttonScene={button} {...props} />
 }
 
 function useClonedScene(url) {
@@ -901,19 +998,27 @@ function JarSet(props) {
   useWood(vacum)
   useWood(button)
 
-  // geser sebesar lebar toples, jadi tidak perlu menebak satuan scene
-  const offsetX = useMemo(() => {
+  // geser set toples dengan menggeser akar scene-nya, BUKAN grup pembungkus
+  const scenes = useMemo(() => {
+    const list = [jar, lid, vacum, button]
+
+    // jarak geser = lebar toples x JAR2_GAP (tidak bergantung satuan scene)
     const box = new THREE.Box3().setFromObject(jar)
-    return -(box.max.x - box.min.x) * JAR2_GAP
-  }, [jar])
+    const offset = new THREE.Vector3(
+      -(box.max.x - box.min.x) * JAR2_GAP,
+      JAR2_Y,
+      JAR2_Z
+    )
 
-  const scenes = useMemo(() => [jar, lid, vacum, button], [jar, lid, vacum, button])
+    list.forEach((s) => {
+      if (!s.userData.base) s.userData.base = s.position.clone() // posisi asli, disimpan sekali
+      s.position.copy(s.userData.base).add(offset) // aman walau dijalankan dua kali (StrictMode)
+    })
+    return list
+  }, [jar, lid, vacum, button])
 
-  return (
-    <group position={[offsetX, JAR2_Y, JAR2_Z]}>
-      <PickableCore scenes={scenes} {...props} />
-    </group>
-  )
+  const lidScenes = useMemo(() => [lid, vacum, button], [lid, vacum, button])
+  return <PickableCore scenes={scenes} lidScenes={lidScenes} buttonScene={button} {...props} />
 }
 
 function TampPickable(props) {
@@ -1488,17 +1593,68 @@ export default function Hero() {
           ← Kembali
         </button>
       </div>
-      {/* tombol bawah tengah: Lihat / Kembali, muncul saat memegang barang */}
+      {/* bawah tengah: Lihat/Kembali + aksi tutup toples */}
+<div
+  className={`absolute bottom-8 left-1/2 flex -translate-x-1/2 gap-3 transition-opacity duration-300 ${
+    isMove && ui.held ? 'opacity-100' : 'pointer-events-none opacity-0'
+  }`}
+>
+  <button
+    type="button"
+    tabIndex={isMove && ui.held ? 0 : -1}
+    onClick={() => {
+      if (ui.inspecting) JAR_ACTIONS.current?.setView('jar') // keluar dari tampilan tutup
+      setUI({ inspecting: !ui.inspecting })
+    }}
+    className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
+  >
+    {ui.inspecting ? '← Kembali' : 'Lihat'}
+    </button>
+
+    {ui.inspecting &&
+      ui.jar &&
+      (ui.jar.lidOn ? (
+        <button
+          type="button"
+          onClick={() => JAR_ACTIONS.current?.removeLid()}
+          className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
+        >
+          Copot tutup
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => JAR_ACTIONS.current?.attachLid()}
+          className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
+        >
+          Pasang kembali
+        </button>
+      ))}
+  </div>
+
+  {/* chevron: ganti tampilan toples <-> tutup (hanya saat tutup sudah dicopot) */}
+  {ui.inspecting &&
+    ui.jar &&
+    !ui.jar.lidOn &&
+    (ui.jar.view === 'jar' ? (
       <button
         type="button"
-        onClick={() => setUI({ inspecting: !ui.inspecting })}
-        tabIndex={isMove && ui.held ? 0 : -1}
-        className={`absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition-opacity duration-300 hover:bg-neutral-900 ${
-          isMove && ui.held ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
-        }`}
+        aria-label="Lihat tutup"
+        onClick={() => JAR_ACTIONS.current?.setView('lid')}
+        className="absolute right-6 top-1/2 h-12 w-12 -translate-y-1/2 rounded-full bg-neutral-900/85 text-2xl text-white backdrop-blur transition hover:bg-neutral-900"
       >
-        {ui.inspecting ? '← Kembali' : 'Lihat'}
+        ›
       </button>
+    ) : (
+      <button
+        type="button"
+        aria-label="Lihat toples"
+        onClick={() => JAR_ACTIONS.current?.setView('jar')}
+        className="absolute left-6 top-1/2 h-12 w-12 -translate-y-1/2 rounded-full bg-neutral-900/85 text-2xl text-white backdrop-blur transition hover:bg-neutral-900"
+      >
+        ‹
+      </button>
+    ))}
     </section>
   )
 }
