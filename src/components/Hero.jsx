@@ -201,7 +201,8 @@ const PICK = {
   tilt: 1, // PC: 1 = ikut miring penuh mengelilingi kamera, 0 = tidak miring sama sekali
   holdRight: 0.5, // PC: geser barang ke kanan kursor (x ukuran barang)
   holdDown: 0.5, // PC: geser barang ke bawah kursor (x ukuran barang)
-  inspectFill: 0.45, // mode lihat: seberapa besar barang di layar (makin besar = makin dekat)
+  inspectFill: 0.5,
+  inspectFillMobile: 0.6,
   spinSpeed: 0.01, // mode lihat: kecepatan putar per piksel geser
   dim: 0.55, // mode lihat: gelap latar (0 sampai 1)
 }
@@ -733,7 +734,8 @@ function PickableCore({ scenes, mode, resetKey }) {
         const radius = i.size.length() / 2
         const fov = THREE.MathUtils.degToRad(camera.fov)
         const half = Math.tan(fov / 2) * Math.min(1, camera.aspect)
-        const dist = radius / (half * PICK.inspectFill)
+        const fill = IS_TOUCH ? PICK.inspectFillMobile : PICK.inspectFill
+        const dist = radius / (half * fill)
         camera.getWorldDirection(tmp.v)
         tmp.t.copy(camera.position).addScaledVector(tmp.v, dist)
         goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
