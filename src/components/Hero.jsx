@@ -2,6 +2,7 @@ import { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } 
 import * as THREE from 'three'
 import { Canvas, useThree, useFrame } from '@react-three/fiber'
 import { useGLTF, Environment } from '@react-three/drei'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 
 const MODEL_URL = `${import.meta.env.BASE_URL}models/portfilter-v1.glb`
 const BG_URL = `${import.meta.env.BASE_URL}models/background-v1.glb`
@@ -40,6 +41,8 @@ const MACHINE2_LID_URL = `${import.meta.env.BASE_URL}models/mesin2/tutup-v1 (1).
 const MACHINE2_BUTTON1_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm1-v1.glb`
 const MACHINE2_BUTTON2_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm2-v1.glb`
 const MACHINE2_BUTTON3_URL = `${import.meta.env.BASE_URL}models/mesin2/buttonm3-v1.glb`
+
+const COFFEE_URL = `${import.meta.env.BASE_URL}models/coffe-v1.glb`
 
 const DEBUG_TABLE = false
 const WOOD_MESH_NAME = ''
@@ -387,6 +390,170 @@ function createGlassMaterial() {
 const FORCE_TOUCH_TEST = false // true = paksa perilaku HP di PC untuk uji coba
 const IS_TOUCH = LOW_END || FORCE_TOUCH_TEST
 
+const BEAN = {
+  color: '#6B4226',
+  coreColor: '#2E1B0E',
+  size: 0.2,      // panjang biji = x diameter dalam toples
+  spacing: 0.75,  // jarak antar biji = x panjang biji
+  wall: 0.07,     // tebal dinding kaca = x radius
+  floor: 0.04,    // tebal dasar = x tinggi toples
+  fill: 0.65,     // tinggi isi = x tinggi toples
+  hideTop: true,  // biji permukaan atas baru tampil saat tutup dibuka
+}
+
+// geometri dan material dibagi oleh semua toples
+const CORE_MATERIAL = new THREE.MeshStandardMaterial({ color: BEAN.coreColor, roughness: 0.9 })
+const CORE_GEOMETRY = new THREE.CylinderGeometry(1, 1, 1, 24)
+const beanGeoCache = new WeakMap()
+const NO_RAYCAST = () => {}
+
+// gabungkan SEMUA mesh biji, pusatkan, jadikan sisi terpanjang = 1
+function getBeanModel(scene) {
+  if (beanGeoCache.has(scene)) return beanGeoCache.get(scene)
+  scene.updateWorldMatrix(true, true)
+
+  const parts = []
+  scene.traverse((o) => {
+    if (!o.isMesh) return
+    const src = o.geometry.clone().applyMatrix4(o.matrixWorld)
+    const flat = src.index ? src.toNonIndexed() : src
+    if (!flat.attributes.normal) flat.computeVertexNormals()
+
+    // atribut tiap bagian harus sama supaya bisa digabung
+    const geo = new THREE.BufferGeometry()
+    const count = flat.attributes.position.count
+    geo.setAttribute('position', flat.attributes.position)
+    geo.setAttribute('normal', flat.attributes.normal)
+    geo.setAttribute('uv', flat.attributes.uv ?? new THREE.BufferAttribute(new Float32Array(count * 2), 2))
+
+    geo.computeBoundingBox()
+    const s = geo.boundingBox.getSize(new THREE.Vector3())
+    parts.push({ geo, material: o.material, volume: s.x * s.y * s.z, name: o.name })
+  })
+
+  // bagian terbesar = badan biji
+  const body = parts.reduce((a, b) => (b.volume > a.volume ? b : a))
+  const materials = parts.map((p) => {
+    const m = p.material.clone()
+    m.side = THREE.DoubleSide
+    if (p === body) {
+      m.map = null
+      m.vertexColors = false
+      m.color.set(BEAN.color)
+    }
+    return m
+  })
+
+  const geometry = mergeGeometries(parts.map((p) => p.geo), true) // true = satu grup per bagian
+  geometry.center()
+  geometry.computeBoundingBox()
+  const s = geometry.boundingBox.getSize(new THREE.Vector3())
+  const k = 1 / Math.max(s.x, s.y, s.z)
+  geometry.scale(k, k, k)
+
+  console.log(`[biji] bagian: ${parts.map((p) => p.name).join(', ')}`)
+  console.log(`[biji] ${geometry.attributes.position.count / 3} segitiga per biji`)
+
+  const model = { geometry, materials }
+  beanGeoCache.set(scene, model)
+  return model
+}
+
+// acak yang hasilnya selalu sama untuk seed yang sama
+function seededRandom(seed) {
+  let a = seed
+  return () => {
+    a = (a + 0x6d2b79f5) | 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function buildBeans(jar, model, seed) {
+  jar.updateWorldMatrix(true, true)
+  const box = new THREE.Box3().setFromObject(jar)
+  const size = box.getSize(new THREE.Vector3())
+  const c = box.getCenter(new THREE.Vector3())
+
+  const R = (Math.min(size.x, size.z) / 2) * (1 - BEAN.wall)
+  // HP: biji lebih besar, jumlahnya jadi kira-kira setengah
+  const bean = 2 * R * BEAN.size * (LOW_END ? Math.SQRT2 : 1)
+  const step = bean * BEAN.spacing
+  const bottom = box.min.y + size.y * BEAN.floor
+  const top = bottom + size.y * BEAN.fill
+  const rand = seededRandom(seed)
+  const jitter = () => (rand() - 0.5) * bean * 0.2
+  const items = [] // [x, y, z, terang]
+
+  // KULIT: 2 lapis di dinding, lapis dalam lebih gelap
+  ;[R - bean * 0.55, R - bean * 1.0].forEach((r, layer) => {
+    const n = Math.floor((2 * Math.PI * r) / step)
+    for (let row = 0, y = bottom + bean * 0.4; y < top - bean * 0.4; row++, y += step) {
+      for (let i = 0; i < n; i++) {
+        const a = ((i + (row % 2) * 0.5 + layer * 0.25) / n) * Math.PI * 2
+        const shade = layer ? 0.55 : 0.75 + 0.25 * ((y - bottom) / (top - bottom))
+        items.push([
+          c.x + Math.cos(a) * r + jitter(),
+          y + jitter(),
+          c.z + Math.sin(a) * r + jitter(),
+          shade,
+        ])
+      }
+    }
+  })
+  const sideCount = items.length
+
+  // permukaan atas: ditaruh paling akhir supaya bisa disembunyikan lewat mesh.count
+  const rTop = R - bean * 0.55
+  for (let x = -rTop; x <= rTop; x += step) {
+    for (let z = -rTop; z <= rTop; z += step) {
+      if (Math.hypot(x, z) > rTop) continue
+      items.push([c.x + x + jitter(), top - bean * 0.3 + rand() * bean * 0.25, c.z + z + jitter(), 1])
+    }
+  }
+
+  // SATU: semua biji dalam satu InstancedMesh, DIAM: diatur sekali
+  const mesh = new THREE.InstancedMesh(model.geometry, model.materials, items.length)
+  const dummy = new THREE.Object3D()
+  const color = new THREE.Color()
+  items.forEach(([x, y, z, shade], i) => {
+    dummy.position.set(x, y, z)
+    dummy.rotation.set(rand() * Math.PI * 2, rand() * Math.PI * 2, rand() * Math.PI * 2)
+    dummy.scale.setScalar(bean * (0.92 + rand() * 0.16))
+    dummy.updateMatrix()
+    mesh.setMatrixAt(i, dummy.matrix)
+    // instanceColor sekarang hanya mengatur terang-gelap
+    mesh.setColorAt(i, color.setScalar(shade * (0.9 + rand() * 0.2)))
+  })
+  mesh.computeBoundingBox()
+  mesh.computeBoundingSphere()
+  mesh.raycast = NO_RAYCAST // BISU
+
+  // ISI: silinder gelap polos
+  const core = new THREE.Mesh(CORE_GEOMETRY, CORE_MATERIAL)
+  const coreH = top - bean * 0.6 - bottom
+  core.scale.set(R - bean * 0.8, coreH, R - bean * 0.8)
+  core.position.set(c.x, bottom + coreH / 2, c.z)
+  core.raycast = NO_RAYCAST
+
+  const group = new THREE.Group()
+  group.add(mesh, core)
+  group.userData.setOpen = (open) => {
+    mesh.count = open || !BEAN.hideTop ? items.length : sideCount
+  }
+  group.userData.setOpen(false)
+  console.log(`[biji] ${items.length} biji (${sideCount} di dinding)`)
+  return group
+}
+
+function useCoffeeBeans(jar, seed) {
+  const { scene } = useGLTF(COFFEE_URL)
+  const beans = useMemo(() => buildBeans(jar, getBeanModel(scene), seed), [jar, scene, seed])
+  useEffect(() => () => beans.children[0].dispose(), [beans])
+  return beans
+}
+
 const ALL_MESHES = () => true
 
 function useGlass(scene, filter = ALL_MESHES) {
@@ -640,6 +807,9 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
     lidScenes.forEach((s) => {
       s.visible = lidOn.current || viewingLid
     })
+    // biji permukaan atas tampil saat tutup dibuka atau sedang dibuka
+    const open = !lidOn.current || !!lidAnim.current
+    scenes.forEach((s) => s.userData.setOpen?.(open))
   }
 
   const syncJarUI = () => {
@@ -1043,7 +1213,8 @@ function JarPickable(props) {
   useWood(vacum)
   useWood(button)
 
-  const scenes = useMemo(() => [jar, lid, vacum, button], [jar, lid, vacum, button])
+  const beans = useCoffeeBeans(jar, 1)
+  const scenes = useMemo(() => [jar, lid, vacum, button, beans], [jar, lid, vacum, button, beans])
   const lidScenes = useMemo(() => [lid, vacum, button], [lid, vacum, button])
   return (
     <PickableCore
@@ -1072,7 +1243,7 @@ function JarSet(props) {
   useWood(button)
 
   // geser set toples dengan menggeser akar scene-nya, BUKAN grup pembungkus
-  const scenes = useMemo(() => {
+  const parts = useMemo(() => {
     const list = [jar, lid, vacum, button]
 
     // jarak geser = lebar toples x JAR2_GAP (tidak bergantung satuan scene)
@@ -1090,7 +1261,11 @@ function JarSet(props) {
     return list
   }, [jar, lid, vacum, button])
 
+  // harus setelah parts, supaya biji dihitung dari toples yang sudah digeser
+  const beans = useCoffeeBeans(parts[0], 7)
+  const scenes = useMemo(() => [...parts, beans], [parts, beans])
   const lidScenes = useMemo(() => [lid, vacum, button], [lid, vacum, button])
+
   return (
     <PickableCore
       scenes={scenes}
@@ -1547,6 +1722,8 @@ useGLTF.preload(MACHINE2_BUTTON1_URL)
 useGLTF.preload(MACHINE2_BUTTON2_URL)
 useGLTF.preload(MACHINE2_BUTTON3_URL)
 
+useGLTF.preload(COFFEE_URL)
+
 function ModeSync({ mode }) {
   const invalidate = useThree((s) => s.invalidate)
 
@@ -1691,15 +1868,16 @@ export default function Hero() {
 >
   <button
     type="button"
+    disabled={ui.busy}
     tabIndex={isMove && ui.held ? 0 : -1}
     onClick={() => {
       if (ui.inspecting) JAR_ACTIONS.current?.setView('jar') // keluar dari tampilan tutup
       setUI({ inspecting: !ui.inspecting })
     }}
-    className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
+    className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900 disabled:opacity-40"
   >
     {ui.inspecting ? '← Kembali' : 'Lihat'}
-    </button>
+  </button>
 
     {ui.inspecting && ui.jar && !ui.jar.lidOn && (
       <button
