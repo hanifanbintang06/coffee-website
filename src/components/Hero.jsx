@@ -207,18 +207,20 @@ const PICK = {
   dim: 0.55, // mode lihat: gelap latar (0 sampai 1)
 }
 
-let uiState = { held: false, inspecting: false, jar: null }
+const LID_ANIM = {
+  vacumMs: 350,    // lama vacum naik
+  pauseMs: 120,    // jeda sebelum tutup naik
+  lidMs: 500,      // lama tutup naik
+  vacumRise: 0.25, // x tinggi tutup
+  lidRise: 0.8,    // x tinggi tutup
+}
+
+let uiState = { held: false, inspecting: false, jar: null, busy: false }
 // jar: null (bukan toples) atau { lidOn, view } milik toples yang sedang dipegang
 const uiListeners = new Set()
 function setUI(patch) {
-  const next = { ...uiState, ...patch }
-  if (
-    next.held === uiState.held &&
-    next.inspecting === uiState.inspecting &&
-    next.jar === uiState.jar
-  )
-    return
-  uiState = next
+  if (Object.keys(patch).every((k) => patch[k] === uiState[k])) return
+  uiState = { ...uiState, ...patch }
   uiListeners.forEach((f) => f())
 }
 // aksi milik toples yang sedang dipegang, dipanggil oleh tombol di Hero
@@ -571,7 +573,7 @@ function Pickable({ url, dots, dotsOpts, ...rest }) {
   return <PickableCore scenes={scenes} {...rest} />
 }
 
-function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
+function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, mode, resetKey }) {
   const group = useRef(null)
   const camera = useThree((s) => s.camera)
   const gl = useThree((s) => s.gl)
@@ -589,6 +591,7 @@ function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
   const holdDist = useRef(1)
   const spin = useRef({ yaw: 0, pitch: 0 })
   const lidOn = useRef(true) // tutup terpasang?
+  const lidAnim = useRef(null) // { start, parts: [{ s, y }] }
   const view = useRef('jar') // 'jar' | 'lid' (hanya bermakna saat tutup dicopot)
   const raycaster = useMemo(() => new THREE.Raycaster(), [])
   const tmp = useMemo(
@@ -637,13 +640,6 @@ function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
   }
 
   const jarActions = {
-    removeLid: () => {
-      if (!lidOn.current) return
-      lidOn.current = false
-      view.current = 'jar'
-      syncJarUI()
-      invalidate()
-    },
     attachLid: () => {
       if (lidOn.current) return
       lidOn.current = true
@@ -661,12 +657,60 @@ function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
     },
   }
 
-  // menekan tombol kayu pada tutup (animasi menyusul)
+  const startLidRemoval = () => {
+    if (lidAnim.current || !lidOn.current) return
+    lidAnim.current = {
+      start: performance.now(),
+      parts: lidScenes.map((s) => ({ s, y: s.position.y })), // posisi asli
+    }
+    setUI({ busy: true })
+    invalidate()
+  }
+
+  // kembalikan posisi asli bagian tutup dan buka kunci
+  const stopLidAnim = () => {
+    const a = lidAnim.current
+    if (!a) return
+    a.parts.forEach(({ s, y }) => {
+      s.position.y = y
+    })
+    lidAnim.current = null
+    setUI({ busy: false })
+  }
+
+  const updateLidAnim = () => {
+    const a = lidAnim.current
+    if (!a || !lidInfo.current) return
+    const { vacumMs, pauseMs, lidMs, vacumRise, lidRise } = LID_ANIM
+    const t = performance.now() - a.start
+    const k1 = easeInOut(THREE.MathUtils.clamp(t / vacumMs, 0, 1))
+    const k2 = easeInOut(THREE.MathUtils.clamp((t - vacumMs - pauseMs) / lidMs, 0, 1))
+    const h = lidInfo.current.size.y
+
+    a.parts.forEach(({ s, y }) => {
+      const first = s === vacumScene
+      s.position.y = y + h * ((first ? vacumRise * k1 : 0) + lidRise * k2)
+    })
+
+    if (t >= vacumMs + pauseMs + lidMs) {
+      stopLidAnim()
+      lidOn.current = false
+      view.current = 'jar'
+      syncJarUI()
+    }
+    invalidate()
+  }
+
+  // tekan tombol pada tutup (mode lihat, tutup masih terpasang) = copot tutup
   const onButtonClick = (e) => {
-    if (e.delta > PICK.tapMove) return
-    if (!(held.current && uiState.inspecting && !lidOn.current && view.current === 'lid')) return
+    if (e.delta > PICK.tapMove || uiState.busy) return
+    if (!(held.current && uiState.inspecting && lidOn.current)) return
+    // tombol harus benda terdepan, supaya tidak bisa ditekan tembus dari belakang
+    let o = e.intersections[0]?.object
+    while (o && o !== buttonScene) o = o.parent
+    if (!o) return
     e.stopPropagation()
-    console.log('[tutup] tombol ditekan') // TODO: animasi tombol/vacum di sini
+    startLidRemoval()
   }
 
   useEffect(() => {
@@ -736,6 +780,7 @@ function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
 
   // reset ke posisi semula (tutup ikut terpasang lagi)
   useEffect(() => {
+    stopLidAnim()
     held.current = false
     lidOn.current = true
     view.current = 'jar'
@@ -744,6 +789,8 @@ function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
     goal.current.set(0, 0, 0)
     invalidate()
   }, [resetKey, invalidate])
+
+  useEffect(() => () => stopLidAnim(), [])
 
   useEffect(() => {
     const el = gl.domElement
@@ -771,11 +818,12 @@ function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
 
     let spinDrag = null
     const sDown = (e) => {
-      if (!(uiState.inspecting && held.current)) return
-      spinDrag = { id: e.pointerId, x: e.clientX, y: e.clientY }
-    }
-    const sMove = (e) => {
-      if (!spinDrag || e.pointerId !== spinDrag.id) return
+    if (uiState.busy || !(uiState.inspecting && held.current)) return
+    spinDrag = { id: e.pointerId, x: e.clientX, y: e.clientY }
+  }
+  const sMove = (e) => {
+    if (uiState.busy) spinDrag = null
+    if (!spinDrag || e.pointerId !== spinDrag.id) return
       spin.current.yaw += (e.clientX - spinDrag.x) * PICK.spinSpeed
       spin.current.pitch += (e.clientY - spinDrag.y) * PICK.spinSpeed
       spinDrag.x = e.clientX
@@ -816,6 +864,7 @@ function PickableCore({ scenes, lidScenes, buttonScene, mode, resetKey }) {
     const viewingLid = insp && !!lidScenes && !lidOn.current && view.current === 'lid'
     const i = viewingLid && lidInfo.current ? lidInfo.current : base
 
+    updateLidAnim()
     applyVisibility()
 
     if (held.current) {
@@ -980,7 +1029,15 @@ function JarPickable(props) {
 
   const scenes = useMemo(() => [jar, lid, vacum, button], [jar, lid, vacum, button])
   const lidScenes = useMemo(() => [lid, vacum, button], [lid, vacum, button])
-  return <PickableCore scenes={scenes} lidScenes={lidScenes} buttonScene={button} {...props} />
+  return (
+    <PickableCore
+      scenes={scenes}
+      lidScenes={lidScenes}
+      vacumScene={vacum}
+      buttonScene={button}
+      {...props}
+    />
+  )
 }
 
 function useClonedScene(url) {
@@ -1018,7 +1075,15 @@ function JarSet(props) {
   }, [jar, lid, vacum, button])
 
   const lidScenes = useMemo(() => [lid, vacum, button], [lid, vacum, button])
-  return <PickableCore scenes={scenes} lidScenes={lidScenes} buttonScene={button} {...props} />
+  return (
+    <PickableCore
+      scenes={scenes}
+      lidScenes={lidScenes}
+      vacumScene={vacum}
+      buttonScene={button}
+      {...props}
+    />
+  )
 }
 
 function TampPickable(props) {
@@ -1611,25 +1676,15 @@ export default function Hero() {
     {ui.inspecting ? '← Kembali' : 'Lihat'}
     </button>
 
-    {ui.inspecting &&
-      ui.jar &&
-      (ui.jar.lidOn ? (
-        <button
-          type="button"
-          onClick={() => JAR_ACTIONS.current?.removeLid()}
-          className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
-        >
-          Copot tutup
-        </button>
-      ) : (
-        <button
-          type="button"
-          onClick={() => JAR_ACTIONS.current?.attachLid()}
-          className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
-        >
-          Pasang kembali
-        </button>
-      ))}
+    {ui.inspecting && ui.jar && !ui.jar.lidOn && (
+      <button
+        type="button"
+        onClick={() => JAR_ACTIONS.current?.attachLid()}
+        className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900"
+      >
+        Pasang kembali
+      </button>
+    )}
   </div>
 
   {/* chevron: ganti tampilan toples <-> tutup (hanya saat tutup sudah dicopot) */}
