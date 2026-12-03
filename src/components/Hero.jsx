@@ -395,6 +395,104 @@ function openPlacedMenu(hostId, holding = false) {
   setUI({ menu: { anchor: ITEMS.get(hostId).top(), actions } })
 }
 
+const MACHINES = new Map() // id -> group mesin
+
+// barang yang bisa terkunci di mesin; barang baru tinggal ditambah di sini
+const DOCKS = {
+  porta: { host: 'machine1', take: 'Ambil portafilter', docked: true },
+  mug1: { host: 'machine1', take: 'Ambil mug', docked: true },
+}
+let lastReleaseAt = 0
+
+// jarak dan tinggi zoom khusus mesin (mesin lebih besar, jadi tidak terlalu dekat)
+const MACHINE_VIEW = {
+  machine1: { dist: 0.55, rise: 0 },
+  machine2: { dist: 0.55, rise: 0 },
+}
+
+function machineBox(id) {
+  const box = new THREE.Box3().setFromObject(MACHINES.get(id))
+  const center = box.getCenter(new THREE.Vector3())
+  const anchor = new THREE.Vector3(center.x, center.y, box.max.z)
+  return { center, anchor }
+}
+
+function openMachineMenu(id) {
+  const { center, anchor } = machineBox(id)
+  const actions = [
+    {
+      label: 'Lihat',
+      run: () =>
+        setUI({ menu: null, focus: Object.assign(center, MACHINE_VIEW[id], { isMachine: true }) }),
+    },
+  ]
+  Object.entries(DOCKS).forEach(([itemId, dock]) => {
+    if (dock.host !== id || !dock.docked || !ITEMS.has(itemId)) return
+    actions.push({
+      label: dock.take,
+      run: (e) => {
+        dock.docked = false
+        setUI({ menu: null })
+        ITEMS.get(itemId).pickUp(e.clientX, e.clientY)
+      },
+    })
+  })
+  setUI({ menu: { anchor, actions } })
+}
+
+function openDockMenu(itemId) {
+  const dock = DOCKS[itemId]
+  setUI({
+    menu: {
+      anchor: machineBox(dock.host).anchor,
+      actions: [
+        {
+          label: 'Letakan',
+          run: () => {
+            ITEMS.get(itemId).returnHome()
+            dock.docked = true
+          },
+        },
+      ],
+    },
+  })
+}
+
+function MachineZone({ id, mode, children }) {
+  const ref = useRef(null)
+
+  useEffect(() => {
+    MACHINES.set(id, ref.current)
+    return () => {
+      MACHINES.delete(id)
+    }
+  }, [id])
+
+  const idle = () => mode === 'move' && !uiState.held && !uiState.bean && !uiState.focus
+
+  return (
+    <group
+      ref={ref}
+      onPointerOver={() => {
+        if (idle()) document.body.style.cursor = 'pointer'
+      }}
+      onPointerOut={() => {
+        document.body.style.cursor = ''
+      }}
+      onClick={(e) => {
+        if (!idle() || uiState.busy || e.delta > PICK.tapMove) return
+        const now = performance.now()
+        if (now - lastReleaseAt < 300 || now - lastBeanAt < 300) return
+        e.stopPropagation()
+        if (uiState.menu) return setUI({ menu: null })
+        openMachineMenu(id)
+      }}
+    >
+      {children}
+    </group>
+  )
+}
+
 function MenuAnchor() {
   const camera = useThree((s) => s.camera)
   const size = useThree((s) => s.size)
@@ -1103,7 +1201,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     z = pushed.z
     const topY = surfaceY(x, z, i.size.x / 2, i.size.z / 2)
     goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
-    dropAt.current = performance.now()
+    dropAt.current = lastReleaseAt = performance.now()
     held.current = false
     view.current = 'jar'
     JAR_ACTIONS.current = null
@@ -1148,7 +1246,16 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     p.y += i.size.y * offsetY
     goal.current.set(p.x - i.center.x, p.y - i.restY, p.z - i.center.z)
     held.current = false
-    dropAt.current = performance.now()
+    dropAt.current = lastReleaseAt = performance.now()
+    JAR_ACTIONS.current = null
+    setUI({ held: false, inspecting: false, jar: null, menu: null })
+    invalidate()
+  }
+
+  const returnHome = () => {
+    goal.current.set(0, 0, 0)
+    held.current = false
+    dropAt.current = lastReleaseAt = performance.now()
     JAR_ACTIONS.current = null
     setUI({ held: false, inspecting: false, jar: null, menu: null })
     invalidate()
@@ -1208,6 +1315,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         setPointer(x, y)
         pickUp(pointer.current)
       },
+      returnHome,
     })
     return () => ITEMS.delete(itemId)
   })
@@ -1242,6 +1350,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     invalidate()
     stopPour()
     POUR_STATE.grams = 0
+    if (DOCKS[itemId]) DOCKS[itemId].docked = true
   }, [resetKey, invalidate])
 
   useEffect(() => () => stopLidAnim(), [])
@@ -1304,6 +1413,11 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > PICK.tapMove) return
       if (uiState.menu) return setUI({ menu: null })
       setPointer(e.clientX, e.clientY)
+      const dock = DOCKS[itemId]
+      if (dock && MACHINES.has(dock.host)) {
+        raycaster.setFromCamera(pointer.current, camera)
+        if (raycaster.intersectObject(MACHINES.get(dock.host), true).length) return openDockMenu(itemId)
+      }
       const occupied = findOccupied()
       if (occupied) return openPlacedMenu(occupied, true)
       const target = findTarget()
@@ -1483,6 +1597,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
         e.stopPropagation()
         if (uiState.menu) return setUI({ menu: null })
+        if (DOCKS[itemId]?.docked) return openMachineMenu(DOCKS[itemId].host)
         const hostId = hostOf(itemId)
         if (hostId) return openPlacedMenu(hostId)
         pickUp(e.pointer)
@@ -1700,7 +1815,7 @@ function BeanPicker() {
         if (!intoJar) return
       } else {
         // ambil 1 biji dari mug, hanya saat mode lihat
-        if (!uiState.focus || PLACED.get(POUR.host) !== POUR.guest) return
+        if (!uiState.focus || uiState.focus.isMachine || PLACED.get(POUR.host) !== POUR.guest) return
         if (POUR_STATE.grams <= 0 || !ITEMS.has(POUR.guest) || !hits(POUR.guest)) return
         takeBean()
       }
@@ -2095,6 +2210,8 @@ function CameraRig({ targetRef, mode }) {
   const focusAt = useRef(new THREE.Vector3())
   const focusK = useRef(0)
 
+  const focusCfg = useRef({ dist: FOCUS.dist, rise: FOCUS.rise })
+
   const applyPose = () => {
     const p = poses.current
     if (!p) return
@@ -2103,8 +2220,8 @@ function CameraRig({ targetRef, mode }) {
     camera.position.lerpVectors(p.idle.pos, p.play.pos, e)
     tmpTarget.lerpVectors(p.idle.target, p.play.target, e)
     if (f > 0) {
-      tmpPos.copy(camera.position).sub(focusAt.current).multiplyScalar(FOCUS.dist).add(focusAt.current)
-      tmpPos.y += camera.position.distanceTo(focusAt.current) * FOCUS.rise
+      tmpPos.copy(camera.position).sub(focusAt.current).multiplyScalar(focusCfg.current.dist).add(focusAt.current)
+      tmpPos.y += camera.position.distanceTo(focusAt.current) * focusCfg.current.rise
       camera.position.lerp(tmpPos, f)
       tmpTarget.lerp(focusAt.current, f)
     }
@@ -2271,7 +2388,11 @@ function CameraRig({ targetRef, mode }) {
       moving = true
     }
 
-    if (uiState.focus) focusAt.current.copy(uiState.focus)
+    if (uiState.focus) {
+      focusAt.current.copy(uiState.focus)
+      focusCfg.current.dist = uiState.focus.dist ?? FOCUS.dist
+      focusCfg.current.rise = uiState.focus.rise ?? FOCUS.rise
+    }
       const focusGoal = uiState.focus ? 1 : 0
       if (focusK.current !== focusGoal) {
         focusK.current = THREE.MathUtils.damp(focusK.current, focusGoal, FOCUS.damp, dt)
@@ -2385,8 +2506,8 @@ export default function Hero() {
             <Background />
             <group ref={focusRef}>
               <Table />
-              <Model mode={mode} resetKey={resetKey} />
-              <Mug mode={mode} resetKey={resetKey} />
+              <Model itemId="porta" mode={mode} resetKey={resetKey} />
+              <Mug itemId="mug1" mode={mode} resetKey={resetKey} />
               <Mug2 itemId="mug2" mode={mode} resetKey={resetKey} />
               <Scales itemId="scales" mode={mode} resetKey={resetKey} />
               <Filter mode={mode} resetKey={resetKey} />
@@ -2404,19 +2525,23 @@ export default function Hero() {
               <PourStream />
               <BeanPicker />
 
-              <Machine />
-              <MachinePipe />
-              <MachineButton1 />
-              <MachineButton2 />
-              <MachineButton3 />
-              
-              <Machine2 />
-              <Machine2Funnel />
-              <Machine2Funnel2 />
-              <Machine2Lid />
-              <Machine2Button1 />
-              <Machine2Button2 />
-              <Machine2Button3 />
+              <MachineZone id="machine1" mode={mode}>
+                <Machine />
+                <MachinePipe />
+                <MachineButton1 />
+                <MachineButton2 />
+                <MachineButton3 />
+              </MachineZone>
+
+              <MachineZone id="machine2" mode={mode}>
+                <Machine2 />
+                <Machine2Funnel />
+                <Machine2Funnel2 />
+                <Machine2Lid />
+                <Machine2Button1 />
+                <Machine2Button2 />
+                <Machine2Button3 />
+              </MachineZone>
             </group>
             <CameraRig targetRef={focusRef} mode={mode} />
             <MenuAnchor />
