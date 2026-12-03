@@ -1118,7 +1118,6 @@ function PickableCore({ scenes, lidScenes, vacumScene, buttonScene, animCfg, mod
     g.position.copy(i.center).add(cur.current).sub(tmp.c)
 
     if (
-      held.current ||
       cur.current.distanceTo(goal.current) > 1e-4 ||
       quat.current.angleTo(tmp.qt) > 1e-4
     ) {
