@@ -232,7 +232,7 @@ const MILK_ANIM = {
   ),
 }
 
-let uiState = { held: false, inspecting: false, jar: null, busy: false, menu: null, focus: null }
+let uiState = { held: false, inspecting: false, jar: null, busy: false, menu: null, focus: null, bean: false }
 // menu: { anchor: Vector3, actions: [{ label, run }] } ; focus: Vector3 titik zoom
 
 // jar: null (bukan toples) atau { lidOn, view } milik toples yang sedang dipegang
@@ -267,7 +267,7 @@ const INTERACTIONS = {
 }
 
 const FOCUS = {
-  dist: 0.5,
+  dist: 0.3,
   rise: 0.5,       // pakai nilaimu sekarang
   damp: 5,
   holdScale: 0.6, // jarak benda di tangan saat zoom; makin kecil = makin dekat ke kamera
@@ -293,13 +293,41 @@ const POUR = {
   forwardAt: 0.3,  // bagian awal perjalanan (0 sampai 1) yang dipakai untuk maju sebelum jatuh
   endShift: 0.25,  // geser titik jatuh ke kanan, x lebar mug (0 = tepat di tengah mug)
 }
+
 const MUG_BEANS = {
-  max: 40,          // jumlah biji maksimal di mug
-  gramsPerBean: 1,  // tiap sekian gram muncul 1 biji
-  size: 0.18,       // x diameter dalam mug
+  max: 250,     // jumlah biji maksimal (sekitar 18 g)
+  size: 0.15,   // x diameter dalam mug
   wall: 0.12,
-  floor: 0.25,      // tinggi dasar tumpukan, naikkan kalau biji tidak terlihat
+  floor: 0.25,
 }
+
+const BEAN_WEIGHT = { min: 0.11, max: 0.17 } // gram per biji
+
+// BEAN_TOTALS[i] = total berat biji ke-1 sampai ke-(i+1)
+const BEAN_TOTALS = []
+for (let i = 0, sum = 0; i < MUG_BEANS.max; i++) {
+  sum += THREE.MathUtils.lerp(BEAN_WEIGHT.min, BEAN_WEIGHT.max, Math.random())
+  BEAN_TOTALS.push(sum)
+}
+
+const beanCount = (grams) => {
+  let n = 0
+  while (n < BEAN_TOTALS.length && BEAN_TOTALS[n] <= grams) n++
+  return n
+}
+const mugWeight = (grams) => BEAN_TOTALS[beanCount(grams) - 1] ?? 0
+
+const TAKE = { step: 1, target: 18 }
+const HELD_BEAN_SIZE = 0.05 // ukuran biji yang dipegang di layar
+let lastBeanAt = 0
+
+function takeBean() {
+  const g = Math.round(POUR_STATE.grams * 10) / 10
+  let next = g - TAKE.step
+  if (g > TAKE.target && next < TAKE.target) next = TAKE.target
+  POUR_STATE.grams = Math.max(0, Math.round(next * 10) / 10)
+}
+
 const TILT_AXIS = new THREE.Vector3(0, 0, 1)
 
 const POUR_STATE = {
@@ -312,6 +340,7 @@ const POUR_STATE = {
   start: new THREE.Vector3(), // titik awal aliran biji
   to: new THREE.Vector3(),
   out: new THREE.Vector3(),   // titik di luar mulut toples, tempat biji mulai jatuh
+  gramsPerSec: 2,  // sekitar 14 biji per detik
 }
 
 function stopPour() {
@@ -1171,6 +1200,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
   useEffect(() => {
     if (!itemId) return
     ITEMS.set(itemId, {
+      isOpen: () => !!lidScenes && !lidOn.current,
       group: () => group.current,
       top,
       placeOn,
@@ -1207,7 +1237,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     view.current = 'jar'
     JAR_ACTIONS.current = null
     PLACED.clear()
-    setUI({ held: false, inspecting: false, jar: null, menu: null, focus: null })
+    setUI({ held: false, inspecting: false, jar: null, menu: null, focus: null, bean: false })
     goal.current.set(0, 0, 0)
     invalidate()
     stopPour()
@@ -1447,6 +1477,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         document.body.style.cursor = ''
       }}
       onClick={(e) => {
+        if (uiState.bean || performance.now() - lastBeanAt < 300) return
         if (performance.now() - dropAt.current < 300) return
         if (uiState.held || uiState.focus) return
         if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
@@ -1498,7 +1529,7 @@ function buildScalesDisplay(scales) {
     ctx.fillText(text, 4, canvas.height / 2)
     texture.needsUpdate = true
   }
-  setText('000')
+  setText('00.0')
 
   scales.updateWorldMatrix(true, true)
   const box = new THREE.Box3().setFromObject(scales)
@@ -1554,7 +1585,7 @@ function PourStream() {
     if (!POUR_STATE.ready) return
     const d = Math.min(delta, 0.05)
     time.current += d
-    POUR_STATE.grams = Math.min(999, POUR_STATE.grams + d * POUR.gramsPerSec)
+    POUR_STATE.grams = Math.min(BEAN_TOTALS[BEAN_TOTALS.length - 1], POUR_STATE.grams + d * POUR.gramsPerSec)
 
     const { start: from, to, beanSize } = POUR_STATE
     for (let i = 0; i < POUR.stream; i++) {
@@ -1623,6 +1654,82 @@ function buildMugBeans(mug, model) {
   return mesh
 }
 
+function BeanPicker() {
+  const { scene } = useGLTF(COFFEE_URL)
+  const camera = useThree((s) => s.camera)
+  const gl = useThree((s) => s.gl)
+  const invalidate = useThree((s) => s.invalidate)
+  const pointer = useMemo(() => new THREE.Vector2(), [])
+  const raycaster = useMemo(() => new THREE.Raycaster(), [])
+  const mesh = useMemo(() => {
+    const model = getBeanModel(scene)
+    const m = new THREE.Mesh(model.geometry, model.materials)
+    m.rotation.set(0.6, 0.4, 0.3)
+    m.raycast = NO_RAYCAST
+    m.visible = false
+    return m
+  }, [scene])
+
+  useEffect(() => {
+    const el = gl.domElement
+    let down = null
+
+    const setPointer = (e) => {
+      const r = el.getBoundingClientRect()
+      pointer.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1)
+    }
+    const hits = (id) => raycaster.intersectObject(ITEMS.get(id).group(), true).length > 0
+
+    const onDown = (e) => {
+      down = { x: e.clientX, y: e.clientY }
+    }
+    const onMove = (e) => {
+      if (!uiState.bean) return
+      setPointer(e)
+      invalidate()
+    }
+    const onClick = (e) => {
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > PICK.tapMove) return
+      if (uiState.held || uiState.busy || uiState.menu) return
+      setPointer(e)
+      raycaster.setFromCamera(pointer, camera)
+
+      if (uiState.bean) {
+        // buang ke toples yang terbuka
+        const intoJar = [...ITEMS.keys()].some((id) => ITEMS.get(id).isOpen() && hits(id))
+        if (!intoJar) return
+      } else {
+        // ambil 1 biji dari mug, hanya saat mode lihat
+        if (!uiState.focus || PLACED.get(POUR.host) !== POUR.guest) return
+        if (POUR_STATE.grams <= 0 || !ITEMS.has(POUR.guest) || !hits(POUR.guest)) return
+        takeBean()
+      }
+      lastBeanAt = performance.now()
+      setUI({ bean: !uiState.bean })
+    }
+
+    el.addEventListener('pointerdown', onDown)
+    el.addEventListener('click', onClick)
+    window.addEventListener('pointermove', onMove)
+    return () => {
+      el.removeEventListener('pointerdown', onDown)
+      el.removeEventListener('click', onClick)
+      window.removeEventListener('pointermove', onMove)
+    }
+  }, [gl, camera, invalidate, pointer, raycaster])
+
+  useFrame(() => {
+    mesh.visible = uiState.bean
+    if (!uiState.bean) return
+    const dist = camera.near * 8 // dekat kamera, supaya tidak tertutup benda lain
+    raycaster.setFromCamera(pointer, camera)
+    raycaster.ray.at(dist, mesh.position)
+    mesh.scale.setScalar(dist * HELD_BEAN_SIZE)
+  })
+
+  return <primitive object={mesh} />
+}
+
 function Scales(props) {
   const { scene } = useGLTF(SCALES_URL)
   const display = useMemo(() => buildScalesDisplay(scene), [scene])
@@ -1630,7 +1737,7 @@ function Scales(props) {
 
   useFrame(() => {
     display.visible = PLACED.has('scales')
-    const text = String(Math.floor(POUR_STATE.grams)).padStart(3, '0')
+    const text = POUR_STATE.grams.toFixed(1).padStart(4, '0')
     if (display.userData.text !== text) {
       display.userData.text = text
       display.userData.setText(text)
@@ -1672,7 +1779,7 @@ function Mug2(props) {
   const scenes = useMemo(() => [scene, beans], [scene, beans])
 
   useFrame(() => {
-    beans.count = Math.min(MUG_BEANS.max, Math.floor(POUR_STATE.grams / MUG_BEANS.gramsPerBean))
+    beans.count = beanCount(POUR_STATE.grams)
   })
 
   return <PickableCore scenes={scenes} {...props} />
@@ -2239,7 +2346,7 @@ export default function Hero() {
   const ui = useUI()
 
   useEffect(() => {
-    if (!isMove) setUI({ menu: null, focus: null })
+    if (!isMove) setUI({ menu: null, focus: null, bean: false })
   }, [isMove])
 
   // kunci scroll halaman selama mode gerak
@@ -2295,6 +2402,7 @@ export default function Hero() {
               <JarPickable itemId="jar1" mode={mode} resetKey={resetKey} />
               <JarSet itemId="jar2" mode={mode} resetKey={resetKey} />
               <PourStream />
+              <BeanPicker />
 
               <Machine />
               <MachinePipe />
@@ -2443,14 +2551,27 @@ export default function Hero() {
       )}
     </div>
 
-    {ui.focus && (
-      <button
-        type="button"
-        onClick={() => setUI({ focus: null })}
-        className="absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
-      >
-        ← Kembali
-      </button>
+    {(ui.focus || ui.bean) && (
+      <div className="absolute bottom-8 left-1/2 flex -translate-x-1/2 gap-3">
+        {ui.focus && (
+          <button
+            type="button"
+            onClick={() => setUI({ focus: null })}
+            className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
+          >
+            ← Kembali
+          </button>
+        )}
+        {ui.bean && (
+          <button
+            type="button"
+            onClick={() => setUI({ bean: false })}
+            className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
+          >
+            Buang biji
+          </button>
+        )}
+      </div>
     )}
     </section>
   )
