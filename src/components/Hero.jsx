@@ -93,6 +93,101 @@ const easeInOut = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) 
 // Interaksi barang (mode bermain)
 const TABLE_BOX = new THREE.Box3() // diisi oleh Table, dipakai untuk membatasi area taruh
 
+const TABLE_FULL = new THREE.Box3() // seluruh meja (kayu + besi), untuk batas taruh
+const TABLE_MESHES = [] // semua mesh meja, untuk membaca tinggi permukaan
+const SURFACE_SAMPLE = 0.8 // titik cek di tepi alas barang (x setengah ukuran), 0 = hanya titik tengah
+const surfaceRay = new THREE.Raycaster()
+const DOWN = new THREE.Vector3(0, -1, 0)
+
+// tinggi permukaan meja tertinggi di bawah alas barang di (x, z)
+function surfaceY(x, z, hx, hz) {
+  const fallback = TABLE_BOX.isEmpty() ? 0 : TABLE_BOX.max.y
+  if (!TABLE_MESHES.length || TABLE_FULL.isEmpty()) return fallback
+  const k = SURFACE_SAMPLE
+  const pts = [
+    [x, z],
+    [x - hx * k, z - hz * k],
+    [x + hx * k, z - hz * k],
+    [x - hx * k, z + hz * k],
+    [x + hx * k, z + hz * k],
+  ]
+  let best = -Infinity
+  const from = new THREE.Vector3()
+  for (const [px, pz] of pts) {
+    from.set(px, TABLE_FULL.max.y + 1, pz)
+    surfaceRay.set(from, DOWN)
+    const hit = surfaceRay.intersectObjects(TABLE_MESHES, false)[0]
+    if (hit && hit.point.y > best) best = hit.point.y
+  }
+  return best === -Infinity ? fallback : best
+}
+
+// Rintangan statis (mesin). Kotaknya dibaca dari model saat dimuat.
+const OBSTACLES = new Map() // key -> Box3
+const OBSTACLE_GAP = 0.03 // jarak tambahan antara barang dan mesin
+
+const OBSTACLE_EPS = 1e-3 // toleransi pembulatan
+
+function overlapsBox(x, z, hx, hz, b) {
+  const cx = (b.min.x + b.max.x) / 2
+  const cz = (b.min.z + b.max.z) / 2
+  const bx = (b.max.x - b.min.x) / 2
+  const bz = (b.max.z - b.min.z) / 2
+  return (
+    Math.abs(x - cx) < hx + bx - OBSTACLE_EPS &&
+    Math.abs(z - cz) < hz + bz - OBSTACLE_EPS
+  )
+}
+
+// geser (x, z) keluar dari rintangan ke SISI TERDEKAT; hx, hz = setengah ukuran barang
+function resolveObstacles(x, z, hx, hz) {
+  hx += OBSTACLE_GAP
+  hz += OBSTACLE_GAP
+  const boxes = [...OBSTACLES.values()].filter((b) => !b.isEmpty())
+  const hit = boxes.find((b) => overlapsBox(x, z, hx, hz, b))
+  if (!hit) return { x, z }
+
+  const inTable = (px, pz) =>
+    TABLE_BOX.isEmpty() ||
+    (px - hx >= TABLE_BOX.min.x - OBSTACLE_EPS &&
+      px + hx <= TABLE_BOX.max.x + OBSTACLE_EPS &&
+      pz - hz >= TABLE_BOX.min.z - OBSTACLE_EPS &&
+      pz + hz <= TABLE_BOX.max.z + OBSTACLE_EPS)
+
+  // jarak dorong ke tiap sisi (dari posisi barang), lalu urutkan dari yang terkecil
+  const candidates = [
+    { side: 'kiri', x: hit.min.x - hx, z },
+    { side: 'kanan', x: hit.max.x + hx, z },
+    { side: 'belakang', x, z: hit.min.z - hz },
+    { side: 'depan', x, z: hit.max.z + hz },
+  ]
+    .map((c) => ({ ...c, d: Math.abs(c.x - x) + Math.abs(c.z - z) }))
+    .map((c) => ({
+      ...c,
+      ok:
+        inTable(c.x, c.z) &&
+        !boxes.some((b) => overlapsBox(c.x, c.z, hx, hz, b)),
+    }))
+    .sort((a, b) => a.d - b.d)
+
+  // console.log('[obstacle]', candidates.map((c) => `${c.side}:${c.d.toFixed(2)}:${c.ok}`).join(' '))
+
+  const best = candidates.find((c) => c.ok)
+  return best ? { x: best.x, z: best.z } : { x, z }
+}
+
+function useObstacle(key, scenes) {
+  useEffect(() => {
+    if (!OBSTACLES.has(key)) OBSTACLES.set(key, new THREE.Box3())
+    const box = OBSTACLES.get(key)
+    scenes.forEach((s) => {
+      s.updateWorldMatrix(true, true)
+      box.expandByObject(s)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+}
+
 const PICK = {
   lift: 0.9, // PC: tinggi angkat = tinggi benda x angka ini
   toward: 0.8, // PC: seberapa maju ke arah kamera (x ukuran benda)
@@ -464,13 +559,18 @@ function PickableCore({ scenes, mode, resetKey }) {
   const dropTo = (x, z) => {
     const i = info.current
     if (!i) return
-    if (!TABLE_BOX.isEmpty()) {
+    const area = TABLE_FULL.isEmpty() ? TABLE_BOX : TABLE_FULL
+    if (!area.isEmpty()) {
       const hx = i.size.x / 2 + PICK.margin
       const hz = i.size.z / 2 + PICK.margin
-      x = THREE.MathUtils.clamp(x, TABLE_BOX.min.x + hx, TABLE_BOX.max.x - hx)
-      z = THREE.MathUtils.clamp(z, TABLE_BOX.min.z + hz, TABLE_BOX.max.z - hz)
+      x = THREE.MathUtils.clamp(x, area.min.x + hx, area.max.x - hx)
+      z = THREE.MathUtils.clamp(z, area.min.z + hz, area.max.z - hz)
     }
-    const topY = TABLE_BOX.isEmpty() ? i.restY : TABLE_BOX.max.y
+    const pushed = resolveObstacles(x, z, i.size.x / 2, i.size.z / 2)
+    x = pushed.x
+    z = pushed.z
+    const topY = surfaceY(x, z, i.size.x / 2, i.size.z / 2)
+    goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
     goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
     dropAt.current = performance.now()
     held.current = false
@@ -695,6 +795,23 @@ function JarSet(props) {
   )
 }
 
+function TampPickable(props) {
+  const tamp1 = useGLTF(TAMP1_URL).scene
+  const tamp2 = useGLTF(TAMP2_URL).scene
+
+  const scenes = useMemo(() => [tamp1, tamp2], [tamp1, tamp2])
+  return <PickableCore scenes={scenes} {...props} />
+}
+
+function Milk(props) {
+  const milk = useGLTF(MILK_URL).scene
+  const milklid1 = useGLTF(LID1_MILK_URL).scene
+  const milklid2 = useGLTF(LID2_MILK_URL).scene
+
+  const scenes = useMemo(() => [milk, milklid1, milklid2], [milk, milklid1, milklid2])
+  return <PickableCore scenes={scenes} {...props} />
+}
+
 function Background() {
   const { scene } = useGLTF(BG_URL)
   return <primitive object={scene} />
@@ -743,6 +860,11 @@ function Table() {
 
     if (targets[0]) TABLE_BOX.setFromObject(targets[0])
 
+    TABLE_FULL.setFromObject(scene)
+    meshes.forEach((m) => {
+      if (!TABLE_MESHES.includes(m)) TABLE_MESHES.push(m)
+    })
+
     if (DEBUG_TABLE) {
       console.table(
         meshes.map((m) => {
@@ -790,6 +912,10 @@ function MiniTable() {
       m.material = woodMaterial
     })
     fitWood(woodMaterial, meshes, WOOD_MINI)
+
+    meshes.forEach((m) => {
+      if (!TABLE_MESHES.includes(m)) TABLE_MESHES.push(m)
+    })
     invalidate()
   }, [scene, woodMaterial, invalidate])
 
@@ -804,11 +930,13 @@ function MiniTable() {
 
 function Machine() {
   const { scene } = useGLTF(MACHINE_URL)
+  useObstacle('machine1', [scene])
   return <primitive object={scene} />
 }
 
 function MachinePipe() {
   const { scene } = useGLTF(MACHINE_PIPE_URL)
+  useObstacle('machine1', [scene]) // pipa uap ikut menghalangi
   return <primitive object={scene} />
 }
 
@@ -827,33 +955,9 @@ function MachineButton3() {
   return <primitive object={scene} />
 }
 
-function Tamp1() {
-  const { scene } = useGLTF(TAMP1_URL)
-  return <primitive object={scene} />
-}
-
-function Tamp2() {
-  const { scene } = useGLTF(TAMP2_URL)
-  return <primitive object={scene} />
-}
-
-function Milk() {
-  const { scene } = useGLTF(MILK_URL)
-  return <primitive object={scene} />
-}
-
-function MilkLid1() {
-  const { scene } = useGLTF(LID1_MILK_URL)
-  return <primitive object={scene} />
-}
-
-function MilkLid2() {
-  const { scene } = useGLTF(LID2_MILK_URL)
-  return <primitive object={scene} />
-}
-
 function Machine2() {
   const { scene } = useGLTF(MACHINE2_URL)
+  useObstacle('machine2', [scene])
   return <primitive object={scene} />
 }
 
@@ -1184,12 +1288,9 @@ export default function Hero() {
               <MiniTable />
               <Weiss mode={mode} resetKey={resetKey} />
 
-              <Milk />
-              <MilkLid1 />
-              <MilkLid2 />
+              <Milk mode={mode} resetKey={resetKey} />
 
-              <Tamp1 />
-              <Tamp2 />
+              <TampPickable mode={mode} resetKey={resetKey} />
 
               <JarPickable mode={mode} resetKey={resetKey} />
               <JarSet mode={mode} resetKey={resetKey} />
