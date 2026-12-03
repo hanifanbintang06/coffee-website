@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import * as THREE from 'three'
 import { Canvas, useThree, useFrame } from '@react-three/fiber'
 import { useGLTF, Environment } from '@react-three/drei'
@@ -199,6 +199,64 @@ const PICK = {
   tapMove: 10, // px, geser lebih dari ini dianggap swipe, bukan tap
   holdDist: 0.6, // PC: jarak barang dari kamera = (jarak kamera ke barang) x angka ini
   tilt: 1, // PC: 1 = ikut miring penuh mengelilingi kamera, 0 = tidak miring sama sekali
+  holdRight: 0.5, // PC: geser barang ke kanan kursor (x ukuran barang)
+  holdDown: 0.5, // PC: geser barang ke bawah kursor (x ukuran barang)
+  inspectFill: 0.45, // mode lihat: seberapa besar barang di layar (makin besar = makin dekat)
+  spinSpeed: 0.01, // mode lihat: kecepatan putar per piksel geser
+  dim: 0.55, // mode lihat: gelap latar (0 sampai 1)
+}
+
+// Status bersama: sedang memegang barang? sedang melihat (inspect)?
+let uiState = { held: false, inspecting: false }
+const uiListeners = new Set()
+function setUI(patch) {
+  const next = { ...uiState, ...patch }
+  if (next.held === uiState.held && next.inspecting === uiState.inspecting) return
+  uiState = next
+  uiListeners.forEach((f) => f())
+}
+function useUI() {
+  return useSyncExternalStore(
+    (cb) => {
+      uiListeners.add(cb)
+      return () => uiListeners.delete(cb)
+    },
+    () => uiState
+  )
+}
+const INSPECT = { planeDist: 0 } // jarak bidang redup dari kamera, diisi barang yang dilihat
+
+function InspectDim() {
+  const ref = useRef(null)
+  const op = useRef(0)
+  const camera = useThree((s) => s.camera)
+  const invalidate = useThree((s) => s.invalidate)
+  const v = useMemo(() => new THREE.Vector3(), [])
+
+  useEffect(() => {
+    uiListeners.add(invalidate)
+    return () => uiListeners.delete(invalidate)
+  }, [invalidate])
+
+  useFrame((_, delta) => {
+    const m = ref.current
+    if (!m) return
+    const target = uiState.inspecting ? PICK.dim : 0
+    op.current = THREE.MathUtils.damp(op.current, target, 8, Math.min(delta, 0.05))
+    m.visible = op.current > 0.002
+    m.material.opacity = op.current
+    camera.getWorldDirection(v)
+    m.position.copy(camera.position).addScaledVector(v, INSPECT.planeDist || 1)
+    m.quaternion.copy(camera.quaternion)
+    if (Math.abs(op.current - target) > 0.002) invalidate()
+  })
+
+  return (
+    <mesh ref={ref} renderOrder={999} visible={false} raycast={() => null}>
+      <planeGeometry args={[5000, 5000]} />
+      <meshBasicMaterial color="black" transparent opacity={0} depthWrite={false} toneMapped={false} />
+    </mesh>
+  )
 }
 
 const WOOD = {
@@ -520,6 +578,7 @@ function PickableCore({ scenes, mode, resetKey }) {
   const cur = useRef(new THREE.Vector3()) // offset posisi yang sedang berjalan (sudah di-damp)
   const quat = useRef(new THREE.Quaternion())
   const holdDist = useRef(1)
+  const spin = useRef({ yaw: 0, pitch: 0 })
   const raycaster = useMemo(() => new THREE.Raycaster(), [])
     const tmp = useMemo(
     () => ({
@@ -531,6 +590,7 @@ function PickableCore({ scenes, mode, resetKey }) {
       c: new THREE.Vector3(),
       axis: new THREE.Vector3(),
       qt: new THREE.Quaternion(),
+      qp: new THREE.Quaternion(),
     }),
     []
   )
@@ -573,6 +633,7 @@ function PickableCore({ scenes, mode, resetKey }) {
     goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
     goal.current.set(x - i.center.x, topY - i.restY, z - i.center.z)
     dropAt.current = performance.now()
+    setUI({ held: false, inspecting: false })
     held.current = false
     invalidate()
   }
@@ -594,6 +655,7 @@ function PickableCore({ scenes, mode, resetKey }) {
   // reset ke posisi semula
   useEffect(() => {
     held.current = false
+    setUI({ held: false, inspecting: false })
     goal.current.set(0, 0, 0)
     invalidate()
   }, [resetKey, invalidate])
@@ -611,6 +673,7 @@ function PickableCore({ scenes, mode, resetKey }) {
       down = { x: e.clientX, y: e.clientY }
     }
     const onClick = (e) => {
+      if (uiState.inspecting) return
       if (!held.current || performance.now() - pickedAt.current < 250) return
       if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > PICK.tapMove) return
       setPointer(e.clientX, e.clientY)
@@ -621,10 +684,34 @@ function PickableCore({ scenes, mode, resetKey }) {
       dropTo(p.x, p.z)
     }
 
+    let spinDrag = null
+    const sDown = (e) => {
+      if (!(uiState.inspecting && held.current)) return
+      spinDrag = { id: e.pointerId, x: e.clientX, y: e.clientY }
+    }
+    const sMove = (e) => {
+      if (!spinDrag || e.pointerId !== spinDrag.id) return
+      spin.current.yaw += (e.clientX - spinDrag.x) * PICK.spinSpeed
+      spin.current.pitch += (e.clientY - spinDrag.y) * PICK.spinSpeed
+      spinDrag.x = e.clientX
+      spinDrag.y = e.clientY
+      invalidate()
+    }
+    const sUp = (e) => {
+      if (spinDrag && e.pointerId === spinDrag.id) spinDrag = null
+    }
+    el.addEventListener('pointerdown', sDown)
+    window.addEventListener('pointermove', sMove)
+    window.addEventListener('pointerup', sUp)
+    window.addEventListener('pointercancel', sUp)
     window.addEventListener('pointermove', onMove)
     el.addEventListener('pointerdown', onDown)
     el.addEventListener('click', onClick)
     return () => {
+      el.removeEventListener('pointerdown', sDown)
+      window.removeEventListener('pointermove', sMove)
+      window.removeEventListener('pointerup', sUp)
+      window.removeEventListener('pointercancel', sUp)
       window.removeEventListener('pointermove', onMove)
       el.removeEventListener('pointerdown', onDown)
       el.removeEventListener('click', onClick)
@@ -638,9 +725,20 @@ function PickableCore({ scenes, mode, resetKey }) {
     if (!g || !i) return
     const d = Math.min(delta, 0.05)
     let tiltAngle = 0
+    const insp = uiState.inspecting && held.current
 
     if (held.current) {
-      if (IS_TOUCH) {
+      if (insp) {
+        // mode lihat: tepat di tengah layar, ukuran menyesuaikan layar
+        const radius = i.size.length() / 2
+        const fov = THREE.MathUtils.degToRad(camera.fov)
+        const half = Math.tan(fov / 2) * Math.min(1, camera.aspect)
+        const dist = radius / (half * PICK.inspectFill)
+        camera.getWorldDirection(tmp.v)
+        tmp.t.copy(camera.position).addScaledVector(tmp.v, dist)
+        goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
+        INSPECT.planeDist = dist + radius * 1.2
+      } else if (IS_TOUCH) {
         // HP: posisi tetap di depan kamera, sedikit ke kanan-bawah
         const dist = camera.position.distanceTo(i.center) * PICK.mobileDist
         camera.getWorldDirection(tmp.v)
@@ -657,6 +755,15 @@ function PickableCore({ scenes, mode, resetKey }) {
         raycaster.setFromCamera(pointer.current, camera)
         const dir = raycaster.ray.direction
         tmp.t.copy(camera.position).addScaledVector(dir, holdDist.current)
+
+        // geser ke kanan-bawah kursor, mengikuti sumbu kamera
+        const big = Math.max(i.size.x, i.size.y, i.size.z)
+        tmp.r.setFromMatrixColumn(camera.matrixWorld, 0).normalize() // kanan kamera
+        tmp.axis.setFromMatrixColumn(camera.matrixWorld, 1).normalize() // atas kamera
+        tmp.t
+          .addScaledVector(tmp.r, big * PICK.holdRight)
+          .addScaledVector(tmp.axis, -big * PICK.holdDown)
+
         goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
 
         // miring mengikuti sudut naik kursor, relatif terhadap arah ke posisi awal barang
@@ -668,6 +775,11 @@ function PickableCore({ scenes, mode, resetKey }) {
     // rotasi: berputar di sumbu kanan kamera
     tmp.axis.setFromMatrixColumn(camera.matrixWorld, 0).normalize()
     tmp.qt.setFromAxisAngle(tmp.axis, tiltAngle)
+    if (insp) {
+      tmp.qt.setFromAxisAngle(UP, spin.current.yaw)
+      tmp.qp.setFromAxisAngle(tmp.axis, spin.current.pitch)
+      tmp.qt.premultiply(tmp.qp)
+    }
     const k = 1 - Math.exp(-PICK.damp * d)
     quat.current.slerp(tmp.qt, k)
 
@@ -700,15 +812,22 @@ function PickableCore({ scenes, mode, resetKey }) {
       }}
       onClick={(e) => {
         if (performance.now() - dropAt.current < 300) return
+        if (uiState.held) return
         if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
         e.stopPropagation()
         pointer.current.copy(e.pointer)
         held.current = true
+        spin.current.yaw = 0
+        spin.current.pitch = 0
+
+        // jarak angkat = jarak kamera ke barang x PICK.holdDist
         if (info.current) {
           holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
         }
         pickedAt.current = performance.now()
         document.body.style.cursor = ''
+
+        setUI({ held: true, inspecting: false })
         invalidate()
       }}
     >
@@ -1113,6 +1232,7 @@ function CameraRig({ targetRef, mode }) {
       if (e.pointerType !== 'mouse') return
       const n = clampN(((e.clientX / window.innerWidth) * 2 - 1) / MOUSE_FULL_AT)
       lastN.current = n
+      if (uiState.inspecting) return
       if (DEBUG_CAM) console.log('[cam] mouse', modeRef.current, yawReady.current, n.toFixed(2))
       if (modeRef.current !== 'move' || !yawReady.current) return
       inputN.current = n
@@ -1121,6 +1241,7 @@ function CameraRig({ targetRef, mode }) {
 
     let drag = null
     const onDown = (e) => {
+      if (uiState.inspecting) return
       if (e.pointerType === 'mouse') return
       if (modeRef.current !== 'move' || !yawReady.current) return
       drag = { id: e.pointerId, x: e.clientX, n: inputN.current }
@@ -1244,6 +1365,7 @@ export default function Hero() {
   const [mode, setMode] = useState('idle') // 'idle' = diam, 'move' = bisa gerak
   const isMove = mode === 'move'
   const [resetKey, setResetKey] = useState(0)
+  const ui = useUI()
 
   // kunci scroll halaman selama mode gerak
   useEffect(() => {
@@ -1310,6 +1432,7 @@ export default function Hero() {
               <Machine2Button3 />
             </group>
             <CameraRig targetRef={focusRef} mode={mode} />
+            <InspectDim />
             <Environment preset="apartment" environmentIntensity={0.65} />
           </Suspense>
           <ModeSync mode={mode} />
@@ -1342,7 +1465,7 @@ export default function Hero() {
       {/* tombol kanan atas: reset + kembali, hanya tampil di mode gerak */}
       <div
         className={`absolute right-6 top-6 flex gap-2 transition-opacity duration-500 ${
-          isMove ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
+          isMove && !ui.inspecting ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
         <button
@@ -1363,6 +1486,17 @@ export default function Hero() {
           ← Kembali
         </button>
       </div>
+      {/* tombol bawah tengah: Lihat / Kembali, muncul saat memegang barang */}
+      <button
+        type="button"
+        onClick={() => setUI({ inspecting: !ui.inspecting })}
+        tabIndex={isMove && ui.held ? 0 : -1}
+        className={`absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition-opacity duration-300 hover:bg-neutral-900 ${
+          isMove && ui.held ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
+        {ui.inspecting ? '← Kembali' : 'Lihat'}
+      </button>
     </section>
   )
 }
