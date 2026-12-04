@@ -2312,6 +2312,58 @@ function createPowderTexture() {
   return texture
 }
 
+const SMOOTH_BUMP = {
+  count: 7,      // jumlah gundukan
+  amp: 0.3,      // tinggi gundukan, x tebal bubuk (naikkan kalau kurang terlihat dari samping)
+  sizeMin: 0.1,  // lebar gundukan terkecil, x radius bubuk
+  sizeMax: 0.22, // lebar gundukan terbesar
+  noise: 0.04,   // riak halus di seluruh permukaan, x tebal bubuk (0 = mulus)
+}
+
+function buildSmoothLayer(material) {
+  const rand = seededRandom(21)
+  const blobs = Array.from({ length: SMOOTH_BUMP.count }, () => {
+    const a = rand() * Math.PI * 2
+    const r = Math.sqrt(rand()) * 0.8
+    return {
+      x: Math.cos(a) * r,
+      z: Math.sin(a) * r,
+      s: THREE.MathUtils.lerp(SMOOTH_BUMP.sizeMin, SMOOTH_BUMP.sizeMax, rand()),
+      h: 0.4 + 0.6 * rand(),
+    }
+  })
+
+  // sisi samping (tanpa tutup atas)
+  const side = new THREE.Mesh(new THREE.CylinderGeometry(1.002, 1.002, 1.01, 48, 1, true), material)
+
+  // permukaan atas: cakram berlingkar-lingkar supaya bisa dibuat bergelombang
+  const topGeo = new THREE.RingGeometry(0, 1, 48, 14)
+  topGeo.rotateX(-Math.PI / 2)
+  const pos = topGeo.attributes.position
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i)
+    const z = pos.getZ(i)
+    let y = 0
+    blobs.forEach((b) => {
+      const d2 = (x - b.x) ** 2 + (z - b.z) ** 2
+      y += b.h * Math.exp(-d2 / (2 * b.s * b.s))
+    })
+    y = y * SMOOTH_BUMP.amp + Math.sin(x * 9 + 1.3) * Math.sin(z * 8 + 0.7) * SMOOTH_BUMP.noise
+    const edge = Math.hypot(x, z)
+    y *= 1 - THREE.MathUtils.smoothstep(edge, 0.85, 1) // tepi tetap rata
+    pos.setY(i, 0.505 + Math.max(0, y))
+  }
+  topGeo.computeVertexNormals()
+  const top = new THREE.Mesh(topGeo, material)
+
+  const group = new THREE.Group()
+  group.add(side, top)
+  group.traverse((o) => {
+    o.raycast = NO_RAYCAST
+  })
+  return group
+}
+
 function buildPortaPowder(porta) {
   porta.updateWorldMatrix(true, true)
   const box = new THREE.Box3().setFromObject(porta)
@@ -2328,21 +2380,16 @@ function buildPortaPowder(porta) {
   mesh.position.set(c.x, mesh.userData.floor, box.min.z + size.x * PORTA_POWDER.back)
   mesh.raycast = NO_RAYCAST
   mesh.visible = false
-    // lapisan cokelat polos di atas bubuk bergumpal, makin tampak saat diaduk
-  const smooth = new THREE.Mesh(
-    mesh.geometry,
-    new THREE.MeshStandardMaterial({
-      color: GRIND.color,
-      roughness: 1,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-    })
-  )
-  smooth.scale.set(1.002, 1.01, 1.002)
-  smooth.raycast = NO_RAYCAST
-  mesh.add(smooth)
-  mesh.userData.smooth = smooth
+  // lapisan cokelat polos berpermukaan tidak rata, makin tampak saat diaduk
+  const smoothMat = new THREE.MeshStandardMaterial({
+    color: GRIND.color,
+    roughness: 1,
+    transparent: true,
+    opacity: 0,
+    side: THREE.DoubleSide,
+  })
+  mesh.add(buildSmoothLayer(smoothMat))
+  mesh.userData.smoothMat = smoothMat
   return mesh
 }
 
@@ -2364,7 +2411,7 @@ function Model(props) {
     powder.visible = PORTA.grams > 0
     powder.scale.y = Math.max(h, 0.001)
     powder.position.y = powder.userData.floor + h / 2
-    powder.userData.smooth.material.opacity = PORTA.smooth
+    powder.userData.smoothMat.opacity = PORTA.smooth
   })
 
   return <PickableCore scenes={scenes} {...props} />
