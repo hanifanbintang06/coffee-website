@@ -487,7 +487,7 @@ const STIR = {
   t: 0,
   secPerGram: 1,    // lama mengaduk per gram bubuk (detik)
   flipDeg: 180,     // 0 kalau jarum weiss ternyata sudah menghadap bawah
-  gap: -0.8,        // jarak ujung jarum dari permukaan bubuk, x tinggi weiss (negatif = menusuk)
+  gap: 0,        // jarak ujung jarum dari permukaan bubuk, x tinggi weiss (negatif = menusuk)
   radiusMin: 0.15,  // radius putar terkecil, x radius bubuk
   radiusMax: 0.4,   // radius putar terbesar, x radius bubuk (jaga < 1 supaya tetap di dalam)
   speed: 4,         // kecepatan putar (radian per detik)
