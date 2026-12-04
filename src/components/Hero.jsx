@@ -232,7 +232,7 @@ const MILK_ANIM = {
   ),
 }
 
-let uiState = { held: false, inspecting: false, jar: null, busy: false, menu: null, focus: null, bean: false, rev: 0, item: null } // UBAH
+let uiState = { held: false, inspecting: false, jar: null, busy: false, menu: null, focus: null, bean: false, rev: 0, item: null, pair: null }
 // menu: { anchor: Vector3, actions: [{ label, run }] } ; focus: Vector3 titik zoom
 
 // jar: null (bukan toples) atau { lidOn, view } milik toples yang sedang dipegang
@@ -511,6 +511,47 @@ const emptyActions = () =>
         },
       ]
     : []
+
+// interaksi "pakai alat": satu dipegang, satu lagi di bawah kursor (berlaku dua arah)
+const DISTRIBUTE = {
+  tool: 'weiss',
+  target: 'porta',
+  label: 'Urai gumpalan',
+  toolDist: 0.6, // jarak weiss dari kamera = jarak bidang gelap x angka ini (harus < 1 supaya di depan bidang gelap)
+}
+
+function openUseMenu(otherId) {
+  setUI({
+    menu: {
+      anchor: ITEMS.get(otherId).top(),
+      actions: [{ label: DISTRIBUTE.label, run: (e) => startDistribute(e.clientX, e.clientY) }],
+    },
+  })
+}
+
+function startDistribute(x, y) {
+  const { tool, target } = DISTRIBUTE
+  if (!ITEMS.has(tool) || !ITEMS.has(target)) return
+  if (DOCKS[target]) DOCKS[target].at = null // portafilter diangkat dari mesin
+  GRIND.on = false
+  ITEMS.get(tool).enterPair(x, y)
+  ITEMS.get(target).enterPair(x, y)
+  setUI({
+    menu: null,
+    held: true,
+    item: target,
+    inspecting: true,
+    jar: null,
+    pair: { tool, target },
+  })
+}
+
+function endDistribute() {
+  const pair = uiState.pair
+  if (!pair) return
+  ITEMS.get(pair.tool)?.leavePair() // weiss kembali ke tempat semula
+  setUI({ pair: null })
+}
 
 function machineBox(id) {
   const box = new THREE.Box3().setFromObject(MACHINES.get(id))
@@ -1334,7 +1375,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     held.current = false
     view.current = 'jar'
     JAR_ACTIONS.current = null
-    setUI({ held: false, inspecting: false, jar: null, menu: null })
+    setUI({ held: false, inspecting: false, jar: null, menu: null, pair: null })
     invalidate()
   }
 
@@ -1423,6 +1464,15 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     )?.[0]
   }
 
+  // pasangan alat/wadah di bawah kursor (hanya kalau portafilter ada isinya)
+  const findUse = () => {
+    const other =
+      itemId === DISTRIBUTE.tool ? DISTRIBUTE.target : itemId === DISTRIBUTE.target ? DISTRIBUTE.tool : null
+    if (!other || PORTA.grams <= 0 || !ITEMS.has(other)) return null
+    raycaster.setFromCamera(pointer.current, camera)
+    return raycaster.intersectObject(ITEMS.get(other).group(), true).length > 0 ? other : null
+  }
+
   // mesin terdepan di bawah kursor
   const findMachine = () => {
     raycaster.setFromCamera(pointer.current, camera)
@@ -1492,6 +1542,21 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         pickUp(pointer.current)
       },
       dockTo,
+      enterPair: (x, y) => {
+      setPointer(x, y)
+      held.current = true
+      spin.current.yaw = 0
+      spin.current.pitch = 0
+      pickedAt.current = performance.now()
+      if (info.current) holdDist.current = BASE_CAM.distanceTo(info.current.center) * PICK.holdDist
+      invalidate()
+    },
+    leavePair: () => {
+      goal.current.set(0, 0, 0) // kembali ke tempat semula
+      held.current = false
+      dropAt.current = lastReleaseAt = performance.now()
+      invalidate()
+    },
     })
     return () => ITEMS.delete(itemId)
   })
@@ -1521,7 +1586,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     view.current = 'jar'
     JAR_ACTIONS.current = null
     PLACED.clear()
-    setUI({ held: false, inspecting: false, jar: null, menu: null, focus: null, bean: false })
+    setUI({ held: false, inspecting: false, jar: null, menu: null, focus: null, bean: false, pair: null })
     goal.current.set(0, 0, 0)
     invalidate()
     stopPour()
@@ -1612,6 +1677,8 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       setPointer(e.clientX, e.clientY)
       const occupied = findOccupied()
       if (occupied) return uiState.focus ? undefined : openPlacedMenu(occupied, true)
+      const use = findUse() // BARU: urai gumpalan
+      if (use) return openUseMenu(use)
       const target = findTarget()
       if (target) return openPlaceMenu(itemId, target)
       const machineId = uiState.focus ? null : findMachine()
@@ -1674,7 +1741,11 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     if (!g || !base) return
     const d = Math.min(delta, 0.05)
     let tiltAngle = 0
-    const insp = uiState.inspecting && held.current
+    const pair = uiState.pair
+    const role =
+      held.current && pair ? (itemId === pair.target ? 'target' : itemId === pair.tool ? 'tool' : null) : null
+    const insp = uiState.inspecting && held.current && role !== 'tool' // weiss tidak ikut pose "lihat"
+    const toolDist = role === 'tool' ? INSPECT.planeDist * DISTRIBUTE.toolDist : 0
 
     // saat melihat tutup, yang dipusatkan dan diputar adalah tutupnya
     const viewingLid = insp && !!lidScenes && !lidOn.current && view.current === 'lid'
@@ -1698,7 +1769,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       } else if (IS_TOUCH) {
         // HP: posisi tetap di depan kamera, sedikit ke kanan-bawah
         const near = uiState.focus ? FOCUS.holdScale : 1
-        const dist = camera.position.distanceTo(i.center) * PICK.mobileDist * near
+        const dist = toolDist || camera.position.distanceTo(i.center) * PICK.mobileDist * near
         camera.getWorldDirection(tmp.v)
         tmp.r.crossVectors(tmp.v, UP).normalize() // kanan kamera
         tmp.axis.crossVectors(tmp.r, tmp.v).normalize() // atas kamera
@@ -1713,7 +1784,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         const near = uiState.focus ? FOCUS.holdScale : 1
         raycaster.setFromCamera(pointer.current, camera)
         const dir = raycaster.ray.direction
-        tmp.t.copy(camera.position).addScaledVector(dir, holdDist.current * near)
+        tmp.t.copy(camera.position).addScaledVector(dir, toolDist || holdDist.current * near)
 
         // geseran ikut diskalakan supaya posisinya di layar tetap sama
         const big = Math.max(i.size.x, i.size.y, i.size.z) * near
@@ -2135,6 +2206,40 @@ function Mug2(props) {
   return <PickableCore scenes={scenes} {...props} />
 }
 
+const CLUMP = {
+  dots: 70,              // jumlah bintik hitam
+  dotSize: [2, 6],       // ukuran bintik (kecil, besar)
+  dotColor: '#150b04',
+  lumps: 90,             // jumlah gumpalan terang
+  lumpSize: [6, 14],
+  lumpColor: '#5c3820',
+}
+
+function createPowderTexture() {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 256
+  const ctx = canvas.getContext('2d')
+  const rand = seededRandom(11)
+
+  ctx.fillStyle = GRIND.color
+  ctx.fillRect(0, 0, 256, 256)
+
+  const scatter = (count, [min, max], color) => {
+    ctx.fillStyle = color
+    for (let i = 0; i < count; i++) {
+      ctx.beginPath()
+      ctx.arc(rand() * 256, rand() * 256, min + rand() * (max - min), 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+  scatter(CLUMP.lumps, CLUMP.lumpSize, CLUMP.lumpColor)
+  scatter(CLUMP.dots, CLUMP.dotSize, CLUMP.dotColor)
+
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  return texture
+}
+
 function buildPortaPowder(porta) {
   porta.updateWorldMatrix(true, true)
   const box = new THREE.Box3().setFromObject(porta)
@@ -2142,7 +2247,7 @@ function buildPortaPowder(porta) {
   const c = box.getCenter(new THREE.Vector3())
   const mesh = new THREE.Mesh(
     new THREE.CylinderGeometry(1, 1, 1, 32),
-    new THREE.MeshStandardMaterial({ color: GRIND.color, roughness: 1 })
+    new THREE.MeshStandardMaterial({ map: createPowderTexture(), roughness: 1 })
   )
   const r = size.x * PORTA_POWDER.radius
   mesh.scale.set(r, 0.001, r)
@@ -2907,7 +3012,7 @@ export default function Hero() {
               <MilkCup mode={mode} resetKey={resetKey} />
               <Distribution mode={mode} resetKey={resetKey} />
               <MiniTable />
-              <Weiss mode={mode} resetKey={resetKey} />
+              <Weiss itemId="weiss" mode={mode} resetKey={resetKey} />
 
               <Milk mode={mode} resetKey={resetKey} />
 
@@ -2995,17 +3100,20 @@ export default function Hero() {
         </button>
       </div>
       {/* bawah tengah: Lihat/Kembali + aksi tutup toples */}
-<div
-  className={`absolute bottom-8 left-1/2 flex -translate-x-1/2 gap-3 transition-opacity duration-300 ${
-    isMove && ui.held && !ui.menu && !ui.focus ? 'opacity-100' : 'pointer-events-none opacity-0'
-  }`}
->
+  <div
+    className={`absolute bottom-8 left-1/2 flex -translate-x-1/2 gap-3 transition-opacity duration-300 ${
+      isMove && ui.held && !ui.menu && !ui.focus ? 'opacity-100' : 'pointer-events-none opacity-0'
+    }`}
+  >
   <button
     type="button"
     disabled={ui.busy}
     tabIndex={isMove && ui.held ? 0 : -1}
     onClick={() => {
-      if (ui.inspecting) JAR_ACTIONS.current?.setView('jar') // keluar dari tampilan tutup
+      if (ui.inspecting) {
+        JAR_ACTIONS.current?.setView('jar')
+        endDistribute()
+      }
       setUI({ inspecting: !ui.inspecting })
     }}
     className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900 disabled:opacity-40"
