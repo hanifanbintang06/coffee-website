@@ -232,7 +232,7 @@ const MILK_ANIM = {
   ),
 }
 
-let uiState = { held: false, inspecting: false, jar: null, busy: false, menu: null, focus: null, bean: false }
+let uiState = { held: false, inspecting: false, jar: null, busy: false, menu: null, focus: null, bean: false, rev: 0, item: null } // UBAH
 // menu: { anchor: Vector3, actions: [{ label, run }] } ; focus: Vector3 titik zoom
 
 // jar: null (bukan toples) atau { lidOn, view } milik toples yang sedang dipegang
@@ -242,6 +242,8 @@ function setUI(patch) {
   uiState = { ...uiState, ...patch }
   uiListeners.forEach((f) => f())
 }
+// paksa UI dan canvas update untuk data di luar uiState (tutup, corong)
+const refresh = () => setUI({ menu: null, rev: uiState.rev + 1 })
 // aksi milik toples yang sedang dipegang, dipanggil oleh tombol di Hero
 const JAR_ACTIONS = { current: null }
 function useUI() {
@@ -344,8 +346,10 @@ const POUR_STATE = {
 }
 
 function stopPour() {
+  const wasPouring = POUR_STATE.jarId
   POUR_STATE.jarId = null
   POUR_STATE.ready = false
+  if (wasPouring) refresh()
 }
 
 const hostOf = (id) =>
@@ -372,9 +376,11 @@ function openPlaceMenu(guestId, hostId) {
 function openPlacedMenu(hostId, holding = false) {
   const guestId = PLACED.get(hostId)
   const rule = INTERACTIONS[guestId][hostId]
-  const actions = [
-    {
-      label: 'Lihat',
+  const actions = uiState.focus
+  ? []
+  : [
+      {
+        label: 'Lihat',
       run: () => {
         const box = new THREE.Box3().setFromObject(ITEMS.get(hostId).group())
         box.expandByObject(ITEMS.get(guestId).group())
@@ -397,10 +403,24 @@ function openPlacedMenu(hostId, holding = false) {
 
 const MACHINES = new Map() // id -> group mesin
 
-// barang yang bisa terkunci di mesin; barang baru tinggal ditambah di sini
+const BASE_CAM = new THREE.Vector3() // posisi kamera sebelum di-zoom
+
+// at = mesin tempat barang sedang terkunci (null = tidak terkunci)
+// spots = mesin yang bisa dipakai; null = posisi awal model
 const DOCKS = {
-  porta: { host: 'machine1', take: 'Ambil portafilter', docked: true },
-  mug1: { host: 'machine1', take: 'Ambil mug', docked: true },
+  porta: {
+    take: 'Ambil portafilter',
+    at: 'machine1',
+    spots: {
+      machine1: null,
+      machine2: {
+        x: 0,          // x lebar mesin2; positif = ke kanan
+        drop: 1.4,     // x tinggi portafilter; makin besar = makin rendah
+        forward: 0.55, // x kedalaman mesin2; makin besar = makin ke depan
+      },
+    },
+  },
+  mug1: { take: 'Ambil mug', at: 'machine1', spots: { machine1: null } },
 }
 let lastReleaseAt = 0
 
@@ -416,6 +436,82 @@ const LID2_HINGE = {
   damp: 6,   // kecepatan buka/tutup
 }
 
+const HOPPER = {
+  grams: 0,        // berat biji yang tersimpan di corong
+  funnel: null,    // diisi oleh HopperBeans
+  side: 0.2,       // posisi mulut mug ke kanan, x lebar corong
+  height: 0.6,     // tinggi mulut mug di atas corong, x tinggi mug
+  endShift: 0.05,  // titik jatuh biji, x lebar corong
+  gramsPerSec: 5,  // kecepatan pindah
+  startUp: 0.2,  // tinggi titik awal aliran (di dalam mug)
+  outUp: 0.1,    // tinggi titik mulai jatuh (di luar mulut mug)
+}
+const HOPPER_BEANS = { max: 250, size: 0.13, wall: 0.2, floor: 0.3 }
+
+const GRIND = {
+  on: false,
+  body: null,        // diisi oleh Machine2
+  gramsPerSec: 2,    // kecepatan menggiling
+  color: '#4A2C17',
+  // posisi serbuk, relatif terhadap badan mesin2
+  x: 0,              // x lebar; positif = kanan
+  forward: 0.2,      // x kedalaman; positif = maju
+  top: 0.6,         // titik keluar serbuk (0 = dasar mesin, 1 = puncak)
+  bottom: 0.1,       // titik akhir jatuh tanpa portafilter
+  bottomPorta: 0.25, // titik akhir jatuh kalau ada portafilter
+  count: 80,         // jumlah butiran
+  grain: 0.02,       // ukuran butiran, x lebar mesin
+  spread: 0.04,      // lebar sebaran, x lebar mesin
+  speed: 1.8,        // kecepatan jatuh
+  loss: null
+}
+
+const GRIND_LOSS = {
+  chance: 0.9, // peluang tercecer: 0.5 = 50%, 1 = selalu
+  min: 1,      // gram
+  max: 1.5,    // gram
+}
+
+function rollLoss(total) {
+  const grams =
+    Math.random() < GRIND_LOSS.chance
+      ? THREE.MathUtils.randFloat(GRIND_LOSS.min, GRIND_LOSS.max)
+      : 0
+  return { left: grams, ratio: total > 0 ? Math.min(1, grams / total) : 0 }
+}
+
+const PORTA = { grams: 0 }
+const PORTA_POWDER = {
+  full: 20,     // gram saat keranjang terlihat penuh
+  radius: 0.4, // x lebar portafilter
+  back: 0.45,    // jarak pusat keranjang dari ujung belakang, x lebar, 0.5
+  floor: 0.6,  // dasar serbuk, x tinggi portafilter
+  depth: 0.35,   // tebal saat penuh, x tinggi portafilter
+}
+
+const emptyActions = () =>
+  HOPPER.grams > 0
+    ? [
+        {
+          label: GRIND.on ? 'Stop giling' : 'Giling kopi',
+          bottom: true,
+          run: () => {
+            GRIND.on = !GRIND.on
+            refresh()
+          },
+        },
+        {
+          label: `Kosongkan corong (${HOPPER.grams.toFixed(1)} g)`,
+          run: () => {
+            HOPPER.grams = 0
+            GRIND.on = false
+            GRIND.loss = null
+            refresh()
+          },
+        },
+      ]
+    : []
+
 function machineBox(id) {
   const box = new THREE.Box3().setFromObject(MACHINES.get(id))
   const center = box.getCenter(new THREE.Vector3())
@@ -423,56 +519,66 @@ function machineBox(id) {
   return { center, anchor }
 }
 
-function openMachineMenu(id) {
-  const { center, anchor } = machineBox(id)
-  const actions = [
-    {
-      label: 'Lihat',
-      run: () =>
-        setUI({ menu: null, focus: Object.assign(center, MACHINE_VIEW[id], { isMachine: true }) }),
-    },
-  ]
-  Object.entries(DOCKS).forEach(([itemId, dock]) => {
-    if (dock.host !== id || !dock.docked || !ITEMS.has(itemId)) return
-    actions.push({
+const lidAction = () => ({
+  label: LID2.open ? 'Tutup' : 'Buka tutup',
+  run: () => {
+    LID2.open = !LID2.open
+    refresh()
+  },
+})
+
+const placeAction = (itemId, machineId) => ({
+  label: 'Letakan',
+  run: () => {
+    ITEMS.get(itemId).dockTo(machineId)
+    DOCKS[itemId].at = machineId
+  },
+})
+
+// tombol "Ambil ..." untuk semua barang yang terkunci di mesin ini
+const takeActions = (machineId) =>
+  Object.entries(DOCKS)
+    .filter(([itemId, dock]) => dock.at === machineId && ITEMS.has(itemId))
+    .map(([itemId, dock]) => ({
       label: dock.take,
       run: (e) => {
-        dock.docked = false
+        dock.at = null
         setUI({ menu: null })
         ITEMS.get(itemId).pickUp(e.clientX, e.clientY)
       },
-    })
-  })
+    }))
 
-  if (id === 'machine2') {
-    actions.push({
-      label: LID2.open ? 'Tutup' : 'Buka tutup',
-      run: () => {
-        LID2.open = !LID2.open
-        setUI({ menu: null })
-      },
-    })
-  }
-
+function openMachineMenu(id, holding = false, extra = []) {
+  const { center, anchor } = machineBox(id)
+  const actions = [
+    ...extra,
+    {
+      label: 'Lihat',
+      run: () =>
+        setUI({
+          menu: null,
+          focus: Object.assign(center, MACHINE_VIEW[id], { isMachine: true, machine: id }),
+        }),
+    },
+    ...(holding ? [] : takeActions(id)),
+  ]
+  if (id === 'machine2') actions.push(lidAction(), ...emptyActions())
   setUI({ menu: { anchor, actions } })
 }
 
-function openDockMenu(itemId) {
-  const dock = DOCKS[itemId]
-  setUI({
-    menu: {
-      anchor: machineBox(dock.host).anchor,
-      actions: [
-        {
-          label: 'Letakan',
-          run: () => {
-            ITEMS.get(itemId).returnHome()
-            dock.docked = true
-          },
-        },
-      ],
-    },
-  })
+function openDockMenu(itemId, machineId) {
+  openMachineMenu(machineId, true, [placeAction(itemId, machineId)])
+}
+
+// menu saat sedang zoom di mesin (tanpa "Lihat")
+function openFocusMenu(machineId, holding = false, itemId) {
+  const actions = holding ? [] : takeActions(machineId)
+  if (holding && DOCKS[itemId] && machineId in DOCKS[itemId].spots) {
+    actions.push(placeAction(itemId, machineId))
+  }
+  if (machineId === 'machine2') actions.push(lidAction(), ...emptyActions())
+  if (!actions.length) return
+  setUI({ menu: { anchor: machineBox(machineId).anchor, actions } })
 }
 
 function MachineZone({ id, mode, children }) {
@@ -485,23 +591,28 @@ function MachineZone({ id, mode, children }) {
     }
   }, [id])
 
+  // sedang zoom ke mesin ini dengan tangan kosong
+  const viewing = () => uiState.focus?.machine === id && !uiState.held && !uiState.bean
+  // tampilan biasa dengan tangan kosong
   const idle = () => mode === 'move' && !uiState.held && !uiState.bean && !uiState.focus
 
   return (
     <group
       ref={ref}
       onPointerOver={() => {
-        if (idle()) document.body.style.cursor = 'pointer'
+        if (idle() || viewing()) document.body.style.cursor = 'pointer'
       }}
       onPointerOut={() => {
         document.body.style.cursor = ''
       }}
       onClick={(e) => {
-        if (!idle() || uiState.busy || e.delta > PICK.tapMove) return
+        if (uiState.busy || e.delta > PICK.tapMove) return
+        if (!viewing() && !idle()) return
         const now = performance.now()
         if (now - lastReleaseAt < 300 || now - lastBeanAt < 300) return
         e.stopPropagation()
         if (uiState.menu) return setUI({ menu: null })
+        if (viewing()) return openFocusMenu(id)
         openMachineMenu(id)
       }}
     >
@@ -1101,6 +1212,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
   }
 
   const jarActions = {
+    removeLid: () => startLidRemoval(),
     attachLid: () => {
       if (lidOn.current) return
       lidOn.current = true
@@ -1233,17 +1345,18 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     spin.current.pitch = 0
     view.current = 'jar'
     if (info.current) {
-      holdDist.current = camera.position.distanceTo(info.current.center) * PICK.holdDist
+      holdDist.current = BASE_CAM.distanceTo(info.current.center) * PICK.holdDist
     }
     pickedAt.current = performance.now()
     document.body.style.cursor = ''
     JAR_ACTIONS.current = lidScenes ? jarActions : null
-    setUI({
-      held: true,
-      inspecting: false,
-      jar: lidScenes ? { lidOn: lidOn.current, view: 'jar' } : null,
-    })
-    invalidate()
+      setUI({
+        held: true,
+        item: itemId ?? null, // TAMBAH
+        inspecting: false,
+        jar: lidScenes ? { lidOn: lidOn.current, view: 'jar' } : null,
+      })
+      invalidate()
   }
 
   // titik tengah permukaan atas benda ini
@@ -1269,8 +1382,20 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     invalidate()
   }
 
-  const returnHome = () => {
+  const dockTo = (machineId) => {
+    const spot = DOCKS[itemId].spots[machineId]
+    const i = info.current
     goal.current.set(0, 0, 0)
+    if (spot) {
+      const box = new THREE.Box3().setFromObject(MACHINES.get(machineId))
+      const c = box.getCenter(new THREE.Vector3())
+      const size = box.getSize(new THREE.Vector3())
+      goal.current.set(
+        c.x - i.center.x + size.x * spot.x,
+        -i.size.y * spot.drop,
+        c.z - i.center.z + size.z * spot.forward
+      )
+    }
     held.current = false
     dropAt.current = lastReleaseAt = performance.now()
     JAR_ACTIONS.current = null
@@ -1298,6 +1423,17 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     )?.[0]
   }
 
+  // mesin terdepan di bawah kursor
+  const findMachine = () => {
+    raycaster.setFromCamera(pointer.current, camera)
+    let best = null
+    MACHINES.forEach((machine, id) => {
+      const hit = raycaster.intersectObject(machine, true)[0]
+      if (hit && (!best || hit.distance < best.distance)) best = { id, distance: hit.distance }
+    })
+    return best?.id
+  }
+
   const startPour = () => {
     const mug = ITEMS.get(POUR.guest)?.group()
     if (!mug) return
@@ -1317,6 +1453,29 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       .addScaledVector(inward, -(bodyInfo.current?.size.x ?? size.x) * POUR.forward)
     POUR_STATE.beanSize = scenes.find((s) => s.userData.beanSize)?.userData.beanSize ?? size.x * 0.15
     POUR_STATE.jarId = itemId
+    POUR_STATE.target = 'mug'
+    setUI({ menu: null })
+    invalidate()
+  }
+
+  const startHopperPour = () => {
+    const b = bodyInfo.current
+    if (!HOPPER.funnel || !b) return
+    const box = new THREE.Box3().setFromObject(HOPPER.funnel)
+    const size = box.getSize(new THREE.Vector3())
+    const c = box.getCenter(new THREE.Vector3())
+
+    POUR_STATE.from.set(c.x + size.x * HOPPER.side, box.max.y + b.size.y * HOPPER.height, c.z)
+    POUR_STATE.to.set(c.x + size.x * HOPPER.endShift, box.min.y + size.y * 0.4, c.z)
+    const tiltQ = new THREE.Quaternion().setFromAxisAngle(TILT_AXIS, THREE.MathUtils.degToRad(POUR.tiltDeg))
+    const inward = new THREE.Vector3(0, -1, 0).applyQuaternion(tiltQ)
+    POUR_STATE.start.copy(POUR_STATE.from).addScaledVector(inward, b.size.x * POUR.startIn)
+    POUR_STATE.out.copy(POUR_STATE.from).addScaledVector(inward, -b.size.x * POUR.forward)
+    POUR_STATE.start.y += b.size.y * HOPPER.startUp
+    POUR_STATE.out.y += b.size.y * HOPPER.outUp
+
+    POUR_STATE.target = 'hopper'
+    POUR_STATE.jarId = itemId
     setUI({ menu: null })
     invalidate()
   }
@@ -1332,7 +1491,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         setPointer(x, y)
         pickUp(pointer.current)
       },
-      returnHome,
+      dockTo,
     })
     return () => ITEMS.delete(itemId)
   })
@@ -1367,7 +1526,11 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     invalidate()
     stopPour()
     POUR_STATE.grams = 0
-    if (DOCKS[itemId]) DOCKS[itemId].docked = true
+    HOPPER.grams = 0
+    PORTA.grams = 0   // TAMBAH
+    GRIND.on = false  // TAMBAH
+    GRIND.loss = null
+    if (DOCKS[itemId]) DOCKS[itemId].at = 'machine1'
   }, [resetKey, invalidate])
 
   useEffect(() => () => stopLidAnim(), [])
@@ -1382,17 +1545,25 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
 
     const pDown = (e) => {
       didPour = false
-      if (!canPour || e.button !== 0 || !held.current || lidOn.current) return
+      if (e.button !== 0 || !held.current) return
       if (uiState.inspecting || uiState.busy) return
-      if (PLACED.get(POUR.host) !== POUR.guest) return
       setPointer(e.clientX, e.clientY)
-      if (findOccupied() !== POUR.host) return
+
+      let start = null
+      if (canPour && !lidOn.current && PLACED.get(POUR.host) === POUR.guest && findOccupied() === POUR.host) {
+        start = startPour // toples ke mug2
+      } else if (itemId === POUR.guest && LID2.open && POUR_STATE.grams > 0 && findMachine() === 'machine2') {
+        start = startHopperPour // mug2 ke corong
+      }
+      if (!start) return
+
       pourStart = { x: e.clientX, y: e.clientY }
       pourTimer = setTimeout(() => {
         didPour = true
-        startPour()
+        start()
       }, POUR.holdMs)
     }
+
     const pMove = (e) => {
       if (!pourStart || didPour) return
       if (Math.hypot(e.clientX - pourStart.x, e.clientY - pourStart.y) > PICK.tapMove * 2) {
@@ -1425,20 +1596,30 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     }
     const onClick = (e) => {
       if (didPour) return // klik setelah menuang diabaikan
-      if (uiState.inspecting || uiState.focus) return // saat zoom, klik tidak menaruh
+      const viewing = uiState.focus?.machine
+      if (viewing && held.current) {
+        if (performance.now() - pickedAt.current < 250) return
+        if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > PICK.tapMove) return
+        if (uiState.menu) return setUI({ menu: null })
+        setPointer(e.clientX, e.clientY)
+        if (findMachine() === viewing) openFocusMenu(viewing, true, itemId)
+        return
+      }
+      if (uiState.inspecting || uiState.focus?.isMachine) return
       if (!held.current || performance.now() - pickedAt.current < 250) return
       if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > PICK.tapMove) return
       if (uiState.menu) return setUI({ menu: null })
       setPointer(e.clientX, e.clientY)
-      const dock = DOCKS[itemId]
-      if (dock && MACHINES.has(dock.host)) {
-        raycaster.setFromCamera(pointer.current, camera)
-        if (raycaster.intersectObject(MACHINES.get(dock.host), true).length) return openDockMenu(itemId)
-      }
       const occupied = findOccupied()
-      if (occupied) return openPlacedMenu(occupied, true)
+      if (occupied) return uiState.focus ? undefined : openPlacedMenu(occupied, true)
       const target = findTarget()
       if (target) return openPlaceMenu(itemId, target)
+      const machineId = uiState.focus ? null : findMachine()
+      if (machineId) {
+        const dock = DOCKS[itemId]
+        if (dock && machineId in dock.spots) return openDockMenu(itemId, machineId)
+        return openMachineMenu(machineId, true)
+      }
       const i = info.current
       if (!i) return
       const p = hitPlane(TABLE_BOX.isEmpty() ? i.restY : TABLE_BOX.max.y)
@@ -1610,11 +1791,17 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       onClick={(e) => {
         if (uiState.bean || performance.now() - lastBeanAt < 300) return
         if (performance.now() - dropAt.current < 300) return
-        if (uiState.held || uiState.focus) return
+        const at = DOCKS[itemId]?.at
+        if (at && uiState.focus?.machine === at && !uiState.held) {
+          if (e.delta > PICK.tapMove) return
+          e.stopPropagation()
+          return uiState.menu ? setUI({ menu: null }) : openFocusMenu(at)
+        }
+        if (uiState.held || uiState.focus?.isMachine) return
         if (mode !== 'move' || held.current || e.delta > PICK.tapMove) return
         e.stopPropagation()
         if (uiState.menu) return setUI({ menu: null })
-        if (DOCKS[itemId]?.docked) return openMachineMenu(DOCKS[itemId].host)
+        if (DOCKS[itemId]?.at) return uiState.focus ? undefined : openMachineMenu(DOCKS[itemId].at)
         const hostId = hostOf(itemId)
         if (hostId) return openPlacedMenu(hostId)
         pickUp(e.pointer)
@@ -1717,7 +1904,19 @@ function PourStream() {
     if (!POUR_STATE.ready) return
     const d = Math.min(delta, 0.05)
     time.current += d
-    POUR_STATE.grams = Math.min(BEAN_TOTALS[BEAN_TOTALS.length - 1], POUR_STATE.grams + d * POUR.gramsPerSec)
+      if (POUR_STATE.target === 'hopper') {
+        GRIND.loss = null // biji baru masuk, undian diulang
+
+        const move = Math.min(HOPPER.gramsPerSec * d, POUR_STATE.grams)
+        POUR_STATE.grams -= move
+        HOPPER.grams += move
+        if (POUR_STATE.grams <= 0) stopPour() // mug habis, kembali ke tangan
+      } else {
+        POUR_STATE.grams = Math.min(
+          BEAN_TOTALS[BEAN_TOTALS.length - 1],
+          POUR_STATE.grams + d * POUR.gramsPerSec
+        )
+      }
 
     const { start: from, to, beanSize } = POUR_STATE
     for (let i = 0; i < POUR.stream; i++) {
@@ -1745,19 +1944,19 @@ function PourStream() {
   return <primitive object={mesh} />
 }
 
-function buildMugBeans(mug, model) {
+function buildMugBeans(mug, model, cfg = MUG_BEANS) {
   mug.updateWorldMatrix(true, true)
   const box = new THREE.Box3().setFromObject(mug)
   const size = box.getSize(new THREE.Vector3())
   const c = box.getCenter(new THREE.Vector3())
-  const R = (Math.min(size.x, size.z) / 2) * (1 - MUG_BEANS.wall)
-  const bean = 2 * R * MUG_BEANS.size
+  const R = (Math.min(size.x, size.z) / 2) * (1 - cfg.wall)
+  const bean = 2 * R * cfg.size
   const rand = seededRandom(3)
 
   // susun dari bawah ke atas, urutan dalam satu lapis diacak
   const items = []
   const r = R - bean * 0.5
-  for (let y = box.min.y + size.y * MUG_BEANS.floor; items.length < MUG_BEANS.max; y += bean * 0.55) {
+  for (let y = box.min.y + size.y * cfg.floor; items.length < cfg.max; y += bean * 0.55) {
     const layer = []
     for (let x = -r; x <= r; x += bean * 0.8) {
       for (let z = -r; z <= r; z += bean * 0.8) {
@@ -1768,10 +1967,10 @@ function buildMugBeans(mug, model) {
     items.push(...layer.sort((a, b) => a.order - b.order))
   }
 
-  const mesh = new THREE.InstancedMesh(model.geometry, model.materials, MUG_BEANS.max)
+  const mesh = new THREE.InstancedMesh(model.geometry, model.materials, cfg.max)
   const dummy = new THREE.Object3D()
   const color = new THREE.Color()
-  items.slice(0, MUG_BEANS.max).forEach(({ p }, i) => {
+  items.slice(0, cfg.max).forEach(({ p }, i) => {
     dummy.position.set(...p)
     dummy.rotation.set(rand() * 6, rand() * 6, rand() * 6)
     dummy.scale.setScalar(bean)
@@ -1784,6 +1983,25 @@ function buildMugBeans(mug, model) {
   mesh.raycast = NO_RAYCAST
   mesh.count = 0
   return mesh
+}
+
+function HopperBeans() {
+  const funnel = useGLTF(MACHINE2_FUNNEL_URL).scene
+  const coffee = useGLTF(COFFEE_URL).scene
+  const mesh = useMemo(
+    () => buildMugBeans(funnel, getBeanModel(coffee), HOPPER_BEANS),
+    [funnel, coffee]
+  )
+
+  useEffect(() => {
+    HOPPER.funnel = funnel
+  }, [funnel])
+
+  useFrame(() => {
+    mesh.count = beanCount(HOPPER.grams)
+  })
+
+  return <primitive object={mesh} />
 }
 
 function BeanPicker() {
@@ -1917,8 +2135,123 @@ function Mug2(props) {
   return <PickableCore scenes={scenes} {...props} />
 }
 
+function buildPortaPowder(porta) {
+  porta.updateWorldMatrix(true, true)
+  const box = new THREE.Box3().setFromObject(porta)
+  const size = box.getSize(new THREE.Vector3())
+  const c = box.getCenter(new THREE.Vector3())
+  const mesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(1, 1, 1, 32),
+    new THREE.MeshStandardMaterial({ color: GRIND.color, roughness: 1 })
+  )
+  const r = size.x * PORTA_POWDER.radius
+  mesh.scale.set(r, 0.001, r)
+  mesh.userData.floor = box.min.y + size.y * PORTA_POWDER.floor
+  mesh.userData.depth = size.y * PORTA_POWDER.depth
+  mesh.position.set(c.x, mesh.userData.floor, box.min.z + size.x * PORTA_POWDER.back)
+  mesh.raycast = NO_RAYCAST
+  mesh.visible = false
+  return mesh
+}
+
 function Model(props) {
-  return <Pickable url={MODEL_URL} dots dotsOpts={PORTA_OPTS} {...props} />
+  const { scene } = useGLTF(MODEL_URL)
+  useFilterDots(scene, PORTA_OPTS)
+  const powder = useMemo(() => buildPortaPowder(scene), [scene])
+  const scenes = useMemo(() => [scene, powder], [scene, powder])
+
+  useFrame(() => {
+    const h = powder.userData.depth * Math.min(1, PORTA.grams / PORTA_POWDER.full)
+    powder.visible = PORTA.grams > 0
+    powder.scale.y = Math.max(h, 0.001)
+    powder.position.y = powder.userData.floor + h / 2
+  })
+
+  return <PickableCore scenes={scenes} {...props} />
+}
+
+function GrindFx() {
+  const invalidate = useThree((s) => s.invalidate)
+  const time = useRef(0)
+  const tmp = useMemo(
+    () => ({
+      dummy: new THREE.Object3D(),
+      box: new THREE.Box3(),
+      size: new THREE.Vector3(),
+      c: new THREE.Vector3(),
+    }),
+    []
+  )
+  const mesh = useMemo(() => {
+    const m = new THREE.InstancedMesh(
+      new THREE.TetrahedronGeometry(0.5),
+      new THREE.MeshStandardMaterial({ color: GRIND.color, roughness: 1 }),
+      GRIND.count
+    )
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+    m.raycast = NO_RAYCAST
+    m.frustumCulled = false
+    m.visible = false
+    return m
+  }, [])
+
+  useFrame((_, delta) => {
+    mesh.visible = GRIND.on && !!GRIND.body
+    if (!mesh.visible) return
+    const d = Math.min(delta, 0.05)
+    time.current += d
+
+    const hasPorta = DOCKS.porta.at === 'machine2'
+    const move = Math.min(GRIND.gramsPerSec * d, HOPPER.grams)
+
+    // tutup terbuka: sebagian bubuk bisa tercecer
+    let lost = 0
+    if (hasPorta && LID2.open) {
+      if (!GRIND.loss) GRIND.loss = rollLoss(HOPPER.grams)
+      lost = Math.min(move * GRIND.loss.ratio, GRIND.loss.left)
+      GRIND.loss.left -= lost
+    }
+
+    HOPPER.grams -= move
+    if (hasPorta) PORTA.grams += move - lost
+
+    if (HOPPER.grams <= 0) {
+      GRIND.on = false
+      GRIND.loss = null // isi corong habis, undian berikutnya baru
+      mesh.visible = false
+      refresh()
+      return
+    }
+
+    // serbuk jatuh
+    const { dummy, box, size, c } = tmp
+    box.setFromObject(GRIND.body)
+    box.getSize(size)
+    box.getCenter(c)
+    const x = c.x + size.x * GRIND.x
+    const z = c.z + size.z * GRIND.forward
+    const y0 = box.min.y + size.y * GRIND.top
+    const y1 = box.min.y + size.y * (hasPorta ? GRIND.bottomPorta : GRIND.bottom)
+    const spread = size.x * GRIND.spread
+
+    for (let i = 0; i < GRIND.count; i++) {
+      const t = (time.current * GRIND.speed + i / GRIND.count) % 1
+      const wide = spread * (0.3 + 0.7 * t)
+      dummy.position.set(
+        x + Math.sin(i * 12.9) * wide,
+        y0 + (y1 - y0) * t * t,
+        z + Math.cos(i * 7.3) * wide
+      )
+      dummy.rotation.set(i, t * 8, i * 2)
+      dummy.scale.setScalar(size.x * GRIND.grain)
+      dummy.updateMatrix()
+      mesh.setMatrixAt(i, dummy.matrix)
+    }
+    mesh.instanceMatrix.needsUpdate = true
+    invalidate()
+  })
+
+  return <primitive object={mesh} />
 }
 
 function JarPickable(props) {
@@ -2169,6 +2502,9 @@ function MachineButton3() {
 function Machine2() {
   const { scene } = useGLTF(MACHINE2_URL)
   useObstacle('machine2', [scene])
+  useEffect(() => {
+    GRIND.body = scene
+  }, [scene])
   return <primitive object={scene} />
 }
 
@@ -2271,6 +2607,7 @@ function CameraRig({ targetRef, mode }) {
     const e = progress.current
     const f = focusK.current
     camera.position.lerpVectors(p.idle.pos, p.play.pos, e)
+    BASE_CAM.copy(camera.position)
     tmpTarget.lerpVectors(p.idle.target, p.play.target, e)
     if (f > 0) {
       tmpPos.copy(camera.position).sub(focusAt.current).multiplyScalar(focusCfg.current.dist).add(focusAt.current)
@@ -2520,7 +2857,10 @@ export default function Hero() {
   const ui = useUI()
 
   useEffect(() => {
-    if (!isMove) setUI({ menu: null, focus: null, bean: false })
+    if (!isMove) {
+      GRIND.on = false // TAMBAH
+      setUI({ menu: null, focus: null, bean: false })
+    }
   }, [isMove])
 
   // kunci scroll halaman selama mode gerak
@@ -2589,6 +2929,7 @@ export default function Hero() {
               <MachineZone id="machine2" mode={mode}>
                 <Machine2 />
                 <Machine2Funnel />
+                <HopperBeans />
                 <Machine2Funnel2 />
                 <Machine2Lid resetKey={resetKey} />
                 <Machine2Button1 />
@@ -2597,6 +2938,7 @@ export default function Hero() {
               </MachineZone>
             </group>
             <CameraRig targetRef={focusRef} mode={mode} />
+            <GrindFx /> 
             <MenuAnchor />
             <InspectDim />
             <Environment preset="apartment" environmentIntensity={0.65} />
@@ -2670,6 +3012,31 @@ export default function Hero() {
   >
     {ui.inspecting ? '← Kembali' : 'Lihat'}
   </button>
+  {/* TAMBAH mulai dari sini */}
+  {ui.inspecting && ui.item === 'porta' && (
+    <button
+      type="button"
+      disabled={PORTA.grams <= 0}
+      onClick={() => {
+        PORTA.grams = 0
+        refresh()
+      }}
+      className="whitespace-nowrap rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur disabled:opacity-40"
+    >
+      Kosongkan portafilter ({PORTA.grams.toFixed(1)} g)
+    </button>
+  )}
+
+  {ui.inspecting && ui.jar && ui.jar.lidOn && (
+    <button
+      type="button"
+      disabled={ui.busy}
+      onClick={() => JAR_ACTIONS.current?.removeLid()}
+      className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur transition hover:bg-neutral-900 disabled:opacity-40"
+    >
+      Buka tutup
+    </button>
+  )}
 
     {ui.inspecting && ui.jar && !ui.jar.lidOn && (
       <button
@@ -2710,15 +3077,23 @@ export default function Hero() {
       {ui.menu && (
         <>
           <span className="pointer-events-none absolute h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-lg" />
-          {ui.menu.actions.map((a, idx) => {
-            // sudut dari puncak bundaran; antar tombol berjarak 100 derajat
-            const rad = ((idx - (ui.menu.actions.length - 1) / 2) * 100 * Math.PI) / 180
+          {ui.menu.actions.map((a) => {
+            const LONG = 20
+            const isBottom = (x) => x.bottom || x.label.length > LONG       // TAMBAH
+            const isLong = isBottom(a)                                      // UBAH
+            const group = ui.menu.actions.filter((b) => isBottom(b) === isLong) // UBAH
+            const n = group.indexOf(a)
+            const rad = ((n - (group.length - 1) / 2) * 100 * Math.PI) / 180
             return (
               <button
                 key={a.label}
                 type="button"
                 onClick={a.run}
-                style={{ left: Math.sin(rad) * 80, top: -Math.cos(rad) * 80 }}
+                style={
+                  isLong
+                    ? { left: 0, top: 80 + n * 48 } // di bawah bundaran
+                    : { left: Math.sin(rad) * 80, top: -Math.cos(rad) * 80 } // melingkar seperti biasa
+                }
                 className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full bg-neutral-900/85 px-5 py-2.5 text-sm font-medium text-white backdrop-blur hover:bg-neutral-900"
               >
                 {a.label}
@@ -2734,7 +3109,7 @@ export default function Hero() {
         {ui.focus && (
           <button
             type="button"
-            onClick={() => setUI({ focus: null })}
+            onClick={() => setUI({ focus: null, menu: null })}
             className="rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
           >
             ← Kembali
