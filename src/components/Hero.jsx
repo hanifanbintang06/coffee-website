@@ -538,23 +538,39 @@ const emptyActions = () =>
 
 // interaksi "pakai alat": satu dipegang, satu lagi di bawah kursor (berlaku dua arah)
 const DISTRIBUTE = {
-  tool: 'weiss',
-  target: 'porta',
-  label: 'Urai gumpalan',
-  toolDist: 0.6, // jarak weiss dari kamera = jarak bidang gelap x angka ini (harus < 1 supaya di depan bidang gelap)
+  toolDist: 0.6, // jarak alat dari kamera = jarak bidang gelap x angka ini (harus < 1 supaya di depan bidang gelap)
+  pairs: [
+    {
+      tool: 'weiss',
+      target: 'porta',
+      label: 'Urai gumpalan',
+      ready: () => PORTA.grams > 0,
+    },
+    {
+      tool: 'distribution',
+      target: 'porta',
+      label: 'Ratakan permukaan',
+      ready: () => PORTA.grams > 0 && PORTA.smooth >= 1, // hanya muncul jika sudah diisi & selesai di-weiss
+    },
+  ],
 }
 
-function openUseMenu(otherId) {
+function openUseMenu({ otherId, pair }) {
   setUI({
     menu: {
       anchor: ITEMS.get(otherId).top(),
-      actions: [{ label: DISTRIBUTE.label, run: (e) => startDistribute(e.clientX, e.clientY) }],
+      actions: [
+        {
+          label: pair.label,
+          run: (e) => startDistribute(pair, e.clientX, e.clientY),
+        },
+      ],
     },
   })
 }
 
-function startDistribute(x, y) {
-  const { tool, target } = DISTRIBUTE
+function startDistribute(pair, x, y) {
+  const { tool, target } = pair
   if (!ITEMS.has(tool) || !ITEMS.has(target)) return
   if (DOCKS[target]) DOCKS[target].at = null // portafilter diangkat dari mesin
   GRIND.on = false
@@ -1489,13 +1505,17 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     )?.[0]
   }
 
-  // pasangan alat/wadah di bawah kursor (hanya kalau portafilter ada isinya)
+  // pasangan alat/wadah di bawah kursor (berlaku dua arah)
   const findUse = () => {
-    const other =
-      itemId === DISTRIBUTE.tool ? DISTRIBUTE.target : itemId === DISTRIBUTE.target ? DISTRIBUTE.tool : null
-    if (!other || PORTA.grams <= 0 || !ITEMS.has(other)) return null
     raycaster.setFromCamera(pointer.current, camera)
-    return raycaster.intersectObject(ITEMS.get(other).group(), true).length > 0 ? other : null
+    for (const pair of DISTRIBUTE.pairs) {
+      const other = itemId === pair.tool ? pair.target : itemId === pair.target ? pair.tool : null
+      if (!other || !pair.ready() || !ITEMS.has(other)) continue
+      if (raycaster.intersectObject(ITEMS.get(other).group(), true).length > 0) {
+        return { otherId: other, pair }
+      }
+    }
+    return null
   }
 
   // mesin terdepan di bawah kursor
@@ -1638,7 +1658,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       didPour = false
       if (e.button !== 0 || !held.current) return
       // mode urai: tahan klik di portafilter = weiss mengaduk
-      if (uiState.pair && itemId === uiState.pair.target) {
+      if (uiState.pair?.tool === 'weiss' && itemId === uiState.pair.target) {
         if (uiState.busy) return
         setPointer(e.clientX, e.clientY)
         raycaster.setFromCamera(pointer.current, camera)
@@ -1784,7 +1804,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       held.current && pair ? (itemId === pair.target ? 'target' : itemId === pair.tool ? 'tool' : null) : null
     const insp = uiState.inspecting && held.current && role !== 'tool' // weiss tidak ikut pose "lihat"
     const toolDist = role === 'tool' ? INSPECT.planeDist * DISTRIBUTE.toolDist : 0
-    const stirring = role === 'tool' && STIR.on && !!STIR_REF.powder && ITEMS.has(DISTRIBUTE.target)
+    const stirring = role === 'tool' && STIR.on && !!STIR_REF.powder && ITEMS.has(pair.target)
 
     // saat melihat tutup, yang dipusatkan dan diputar adalah tutupnya
     const viewingLid = insp && !!lidScenes && !lidOn.current && view.current === 'lid'
@@ -1865,7 +1885,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     if (stirring) {
       const S = STIR_TMP
       const p = STIR_REF.powder
-      ITEMS.get(DISTRIBUTE.target).group().getWorldQuaternion(S.q) // arah portafilter sekarang
+      ITEMS.get(pair.target).group().getWorldQuaternion(S.q) // arah portafilter sekarang
       p.getWorldPosition(S.p)
       S.up.set(0, 1, 0).applyQuaternion(S.q)
       S.ex.set(1, 0, 0).applyQuaternion(S.q)
@@ -3157,7 +3177,7 @@ export default function Hero() {
               <Scales itemId="scales" mode={mode} resetKey={resetKey} />
               <Filter mode={mode} resetKey={resetKey} />
               <MilkCup mode={mode} resetKey={resetKey} />
-              <Distribution mode={mode} resetKey={resetKey} />
+              <Distribution itemId="distribution" mode={mode} resetKey={resetKey} />
               <MiniTable />
               <Weiss itemId="weiss" mode={mode} resetKey={resetKey} />
 
