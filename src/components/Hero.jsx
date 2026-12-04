@@ -480,13 +480,37 @@ function rollLoss(total) {
   return { left: grams, ratio: total > 0 ? Math.min(1, grams / total) : 0 }
 }
 
-const PORTA = { grams: 0 }
+const PORTA = { grams: 0, smooth: 0 } // smooth: 0 = gumpal, 1 = sudah rata
+
+const STIR = {
+  on: false,
+  t: 0,
+  secPerGram: 1,    // lama mengaduk per gram bubuk (detik)
+  flipDeg: 180,     // 0 kalau jarum weiss ternyata sudah menghadap bawah
+  gap: -0.8,        // jarak ujung jarum dari permukaan bubuk, x tinggi weiss (negatif = menusuk)
+  radiusMin: 0.15,  // radius putar terkecil, x radius bubuk
+  radiusMax: 0.4,   // radius putar terbesar, x radius bubuk (jaga < 1 supaya tetap di dalam)
+  speed: 4,         // kecepatan putar (radian per detik)
+  breathe: 1.5,     // kecepatan radius mengecil dan membesar
+  damp: 14,         // kehalusan gerak weiss saat mengaduk
+}
+const STIR_REF = { powder: null }
+const STIR_AXIS = new THREE.Vector3(0, 0, 1)
+const STIR_TMP = {
+  q: new THREE.Quaternion(),
+  flip: new THREE.Quaternion(),
+  p: new THREE.Vector3(),
+  up: new THREE.Vector3(),
+  ex: new THREE.Vector3(),
+  ez: new THREE.Vector3(),
+}
+
 const PORTA_POWDER = {
   full: 20,     // gram saat keranjang terlihat penuh
   radius: 0.4, // x lebar portafilter
   back: 0.45,    // jarak pusat keranjang dari ujung belakang, x lebar, 0.5
   floor: 0.6,  // dasar serbuk, x tinggi portafilter
-  depth: 0.35,   // tebal saat penuh, x tinggi portafilter
+  depth: 0.3,   // tebal saat penuh, x tinggi portafilter
 }
 
 const emptyActions = () =>
@@ -547,6 +571,7 @@ function startDistribute(x, y) {
 }
 
 function endDistribute() {
+  STIR.on = false
   const pair = uiState.pair
   if (!pair) return
   ITEMS.get(pair.tool)?.leavePair() // weiss kembali ke tempat semula
@@ -1593,6 +1618,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     POUR_STATE.grams = 0
     HOPPER.grams = 0
     PORTA.grams = 0   // TAMBAH
+    PORTA.smooth = 0
     GRIND.on = false  // TAMBAH
     GRIND.loss = null
     if (DOCKS[itemId]) DOCKS[itemId].at = 'machine1'
@@ -1611,6 +1637,17 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     const pDown = (e) => {
       didPour = false
       if (e.button !== 0 || !held.current) return
+      // mode urai: tahan klik di portafilter = weiss mengaduk
+      if (uiState.pair && itemId === uiState.pair.target) {
+        if (uiState.busy) return
+        setPointer(e.clientX, e.clientY)
+        raycaster.setFromCamera(pointer.current, camera)
+        if (raycaster.intersectObject(group.current, true).length > 0) {
+          STIR.on = true
+          invalidate()
+        }
+        return
+      }
       if (uiState.inspecting || uiState.busy) return
       setPointer(e.clientX, e.clientY)
 
@@ -1636,6 +1673,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       }
     }
     const pUp = () => {
+      STIR.on = false
       clearTimeout(pourTimer)
       pourStart = null
       if (itemId && POUR_STATE.jarId === itemId) {
@@ -1695,7 +1733,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
 
     let spinDrag = null
     const sDown = (e) => {
-    if (uiState.busy || !(uiState.inspecting && held.current)) return
+      if (STIR.on || uiState.busy || !(uiState.inspecting && held.current)) return
     spinDrag = { id: e.pointerId, x: e.clientX, y: e.clientY }
   }
   const sMove = (e) => {
@@ -1746,6 +1784,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       held.current && pair ? (itemId === pair.target ? 'target' : itemId === pair.tool ? 'tool' : null) : null
     const insp = uiState.inspecting && held.current && role !== 'tool' // weiss tidak ikut pose "lihat"
     const toolDist = role === 'tool' ? INSPECT.planeDist * DISTRIBUTE.toolDist : 0
+    const stirring = role === 'tool' && STIR.on && !!STIR_REF.powder && ITEMS.has(DISTRIBUTE.target)
 
     // saat melihat tutup, yang dipusatkan dan diputar adalah tutupnya
     const viewingLid = insp && !!lidScenes && !lidOn.current && view.current === 'lid'
@@ -1822,15 +1861,48 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         .applyQuaternion(tmp.qt)
       goal.current.copy(POUR_STATE.from).sub(tmp.t).sub(base.center)
     }
+
+    if (stirring) {
+      const S = STIR_TMP
+      const p = STIR_REF.powder
+      ITEMS.get(DISTRIBUTE.target).group().getWorldQuaternion(S.q) // arah portafilter sekarang
+      p.getWorldPosition(S.p)
+      S.up.set(0, 1, 0).applyQuaternion(S.q)
+      S.ex.set(1, 0, 0).applyQuaternion(S.q)
+      S.ez.set(0, 0, 1).applyQuaternion(S.q)
+
+      STIR.t += d
+      const a = STIR.t * STIR.speed
+      const breathe = 0.5 + 0.5 * Math.sin(STIR.t * STIR.breathe)
+      const r = p.scale.x * THREE.MathUtils.lerp(STIR.radiusMin, STIR.radiusMax, breathe)
+
+      // pusat weiss: di atas permukaan bubuk, berputar di bidang portafilter
+      S.p
+        .addScaledVector(S.up, p.scale.y / 2 + base.size.y * (0.5 + STIR.gap))
+        .addScaledVector(S.ex, Math.cos(a) * r)
+        .addScaledVector(S.ez, Math.sin(a) * r)
+      goal.current.copy(S.p).sub(base.center)
+
+      // terbalik 180 derajat, mengikuti arah portafilter
+      S.flip.setFromAxisAngle(STIR_AXIS, THREE.MathUtils.degToRad(STIR.flipDeg))
+      tmp.qt.copy(S.q).multiply(S.flip)
+
+      // bubuk merata: 1 detik per gram, hanya dihitung kalau weiss sudah sampai
+      if (cur.current.distanceTo(goal.current) < base.size.y * 0.3) {
+        PORTA.smooth = Math.min(1, PORTA.smooth + d / (Math.max(PORTA.grams, 0.1) * STIR.secPerGram))
+      }
+    }
+    const dampPos = stirring ? STIR.damp : PICK.damp
+
     const damp = pouring ? POUR.damp : PICK.damp
 
-    const k = 1 - Math.exp(-PICK.damp * d)
+    const k = 1 - Math.exp(-dampPos * d)
     quat.current.slerp(tmp.qt, k)
 
     // posisi: damp offset, lalu kompensasi supaya rotasi berpusat di tengah barang
-    cur.current.x = THREE.MathUtils.damp(cur.current.x, goal.current.x, PICK.damp, d)
-    cur.current.y = THREE.MathUtils.damp(cur.current.y, goal.current.y, PICK.damp, d)
-    cur.current.z = THREE.MathUtils.damp(cur.current.z, goal.current.z, PICK.damp, d)
+    cur.current.x = THREE.MathUtils.damp(cur.current.x, goal.current.x, dampPos, d)
+    cur.current.y = THREE.MathUtils.damp(cur.current.y, goal.current.y, dampPos, d)
+    cur.current.z = THREE.MathUtils.damp(cur.current.z, goal.current.z, dampPos, d)
 
     g.quaternion.copy(quat.current)
     tmp.c.copy(i.center).applyQuaternion(quat.current)
@@ -2256,6 +2328,21 @@ function buildPortaPowder(porta) {
   mesh.position.set(c.x, mesh.userData.floor, box.min.z + size.x * PORTA_POWDER.back)
   mesh.raycast = NO_RAYCAST
   mesh.visible = false
+    // lapisan cokelat polos di atas bubuk bergumpal, makin tampak saat diaduk
+  const smooth = new THREE.Mesh(
+    mesh.geometry,
+    new THREE.MeshStandardMaterial({
+      color: GRIND.color,
+      roughness: 1,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    })
+  )
+  smooth.scale.set(1.002, 1.01, 1.002)
+  smooth.raycast = NO_RAYCAST
+  mesh.add(smooth)
+  mesh.userData.smooth = smooth
   return mesh
 }
 
@@ -2265,11 +2352,19 @@ function Model(props) {
   const powder = useMemo(() => buildPortaPowder(scene), [scene])
   const scenes = useMemo(() => [scene, powder], [scene, powder])
 
+    useEffect(() => {
+    STIR_REF.powder = powder
+    return () => {
+      STIR_REF.powder = null
+    }
+  }, [powder])
+
   useFrame(() => {
     const h = powder.userData.depth * Math.min(1, PORTA.grams / PORTA_POWDER.full)
     powder.visible = PORTA.grams > 0
     powder.scale.y = Math.max(h, 0.001)
     powder.position.y = powder.userData.floor + h / 2
+    powder.userData.smooth.material.opacity = PORTA.smooth
   })
 
   return <PickableCore scenes={scenes} {...props} />
@@ -2318,7 +2413,12 @@ function GrindFx() {
     }
 
     HOPPER.grams -= move
-    if (hasPorta) PORTA.grams += move - lost
+    const added = move - lost
+    if (hasPorta && added > 0) {
+      const total = PORTA.grams + added
+      PORTA.smooth = total > 0 ? (PORTA.smooth * PORTA.grams) / total : 0 // bubuk baru masih bergumpal
+      PORTA.grams = total
+    }
 
     if (HOPPER.grams <= 0) {
       GRIND.on = false
@@ -3127,6 +3227,7 @@ export default function Hero() {
       disabled={PORTA.grams <= 0}
       onClick={() => {
         PORTA.grams = 0
+        PORTA.smooth = 0
         refresh()
       }}
       className="whitespace-nowrap rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur disabled:opacity-40"
