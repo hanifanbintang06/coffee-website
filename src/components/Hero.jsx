@@ -480,7 +480,28 @@ function rollLoss(total) {
   return { left: grams, ratio: total > 0 ? Math.min(1, grams / total) : 0 }
 }
 
-const PORTA = { grams: 0, smooth: 0 } // smooth: 0 = gumpal, 1 = sudah rata
+const PORTA = { grams: 0, smooth: 0, level: 0, packed: 0, filter: false }
+
+const FILTER_FIT = {
+  duration: 1.2, // lama animasi (detik)
+  lift: 0.8,     // tinggi di atas portafilter sebelum turun, x lebar filter
+  gap: 0,        // jarak filter dari bubuk, x tinggi filter (negatif = lebih turun)
+  scale: 1,      // ukuran filter saat terpasang (kalau kebesaran, mis. 0.9)
+}
+
+// status tiap tahap, tinggal dibaca: PORTA_STATUS.weissDone
+const PORTA_STATUS = {
+  get weissDone() { return PORTA.grams > 0 && PORTA.smooth >= 1 },
+  get distributionDone() { return PORTA.grams > 0 && PORTA.level >= 1 },
+  get tampDone() { return PORTA.grams > 0 && PORTA.packed >= 1 },
+}
+
+const TAMP = {
+  compress: 0.2, // bubuk menipis 20% setelah ditekan
+  duration: 0.8, // lama turun lalu naik (detik)
+  travel: 0.05,  // jarak gagang turun, x tinggi tamp
+  gap: 0,        // jarak tamp dari bubuk, x tinggi tamp (negatif = lebih turun)
+}
 
 const STIR = {
   on: false,
@@ -494,6 +515,14 @@ const STIR = {
   breathe: 1.5,     // kecepatan radius mengecil dan membesar
   damp: 14,         // kehalusan gerak weiss saat mengaduk
 }
+
+const LEVEL = {
+  speedUp: 2, // 2 = dua kali lebih cepat dari weiss
+  flipDeg: 0, // 180 kalau alatnya ternyata terbalik
+  gap: 0,     // jarak alat dari permukaan, x tinggi alat (negatif = lebih turun)
+  spin: 4,    // kecepatan putar (radian per detik), 0 = diam
+}
+
 const STIR_REF = { powder: null }
 const STIR_AXIS = new THREE.Vector3(0, 0, 1)
 const STIR_TMP = {
@@ -512,6 +541,52 @@ const PORTA_POWDER = {
   floor: 0.6,  // dasar serbuk, x tinggi portafilter
   depth: 0.3,   // tebal saat penuh, x tinggi portafilter
 }
+
+const BREW = {
+  on: false,
+  t: 0,
+  duration: 20, // lama ekstraksi (detik)
+  waterColor: '#dfeaf0',
+  coffeeColor: '#4A2C17',
+  // semua jarak di bawah ini x lebar portafilter
+  headX: 0,
+
+  headZ: 0.32, // makin besar, aliran makin MAJU ke arah gagang
+
+  headY: 0.05,    // TITIK MULAI tanpa portafilter, dari dasar keranjang
+
+  spoutY: 0.2,      // makin besar, titik mulai makin NAIK
+  spread: 0.35,    // jarak tiap aliran ke kiri dan kanan
+
+  splitAt: 0.25,  // di bagian mana aliran selesai membelah (0 sampai 1)
+  end: 1,         // TITIK AKHIR tanpa mug, di bawah portafilter
+  drop: 0.015,    // ukuran butiran air
+  count: 120,     // butiran saat ada portafilter
+  dripCount: 14,  // butiran saat tanpa portafilter (sedikit-sedikit)
+  speed: 1.6,     // kecepatan jatuh
+}
+
+const CUP = { level: 0, coffee: 0 } // level: 0 kosong, 1 tinggi maksimal
+const CUP_FILL = {
+  floor: 0.2,  // dasar cairan, x tinggi mug
+  max: 0.5,     // TINGGI MAKSIMAL cairan, x tinggi mug
+  radius: 0.42, // x lebar mug
+  x: -0.07,         // negatif = menjauh dari gagang
+  z: 0,
+}
+const BREW_REF = { cup: null }
+
+const brewActions = () => [
+  {
+    label: BREW.on ? 'Hentikan seduh' : 'Seduh espreso',
+    bottom: true,
+    run: () => {
+      BREW.on = !BREW.on
+      BREW.t = 0
+      refresh()
+    },
+  },
+]
 
 const emptyActions = () =>
   HOPPER.grams > 0
@@ -536,7 +611,6 @@ const emptyActions = () =>
       ]
     : []
 
-// interaksi "pakai alat": satu dipegang, satu lagi di bawah kursor (berlaku dua arah)
 const DISTRIBUTE = {
   toolDist: 0.6, // jarak alat dari kamera = jarak bidang gelap x angka ini (harus < 1 supaya di depan bidang gelap)
   pairs: [
@@ -550,7 +624,20 @@ const DISTRIBUTE = {
       tool: 'distribution',
       target: 'porta',
       label: 'Ratakan permukaan',
-      ready: () => PORTA.grams > 0 && PORTA.smooth >= 1, // hanya muncul jika sudah diisi & selesai di-weiss
+      ready: () => PORTA_STATUS.weissDone, // setelah weiss selesai
+    },
+    {
+      tool: 'tamp',
+      target: 'porta',
+      label: 'Padatkan',
+      ready: () => PORTA_STATUS.distributionDone, // setelah diratakan
+    },
+    {
+      tool: 'filter',
+      target: 'porta',
+      label: 'Letakan filter',
+      ready: () => PORTA_STATUS.tampDone,
+      run: () => placeFilter(),
     },
   ],
 }
@@ -562,7 +649,7 @@ function openUseMenu({ otherId, pair }) {
       actions: [
         {
           label: pair.label,
-          run: (e) => startDistribute(pair, e.clientX, e.clientY),
+          run: (e) => (pair.run ? pair.run() : startDistribute(pair, e.clientX, e.clientY)),
         },
       ],
     },
@@ -592,6 +679,20 @@ function endDistribute() {
   if (!pair) return
   ITEMS.get(pair.tool)?.leavePair() // weiss kembali ke tempat semula
   setUI({ pair: null })
+}
+
+function placeFilter() {
+  const holdingFilter = uiState.held && uiState.item === 'filter'
+  ITEMS.get('filter')?.leavePair() // lepas dari tangan
+  PORTA.filter = true
+  if (holdingFilter) setUI({ held: false, inspecting: false })
+  refresh()
+}
+
+function removeFilter() {
+  PORTA.filter = false
+  ITEMS.get('filter')?.leavePair() // kembali ke posisi awal
+  refresh()
 }
 
 function machineBox(id) {
@@ -645,6 +746,7 @@ function openMachineMenu(id, holding = false, extra = []) {
     ...(holding ? [] : takeActions(id)),
   ]
   if (id === 'machine2') actions.push(lidAction(), ...emptyActions())
+  if (id === 'machine1') actions.push(...brewActions())
   setUI({ menu: { anchor, actions } })
 }
 
@@ -659,6 +761,7 @@ function openFocusMenu(machineId, holding = false, itemId) {
     actions.push(placeAction(itemId, machineId))
   }
   if (machineId === 'machine2') actions.push(lidAction(), ...emptyActions())
+  if (machineId === 'machine1') actions.push(...brewActions())
   if (!actions.length) return
   setUI({ menu: { anchor: machineBox(machineId).anchor, actions } })
 }
@@ -1243,6 +1346,8 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
   const spin = useRef({ yaw: 0, pitch: 0 })
   const lidOn = useRef(true) // tutup terpasang?
   const lidAnim = useRef(null) // { start, parts: [{ s, y }] }
+  const pressT = useRef(0) // progres tekan tamp, 0 sampai 1
+  const fit = useRef(null)
   const view = useRef('jar') // 'jar' | 'lid' (hanya bermakna saat tutup dicopot)
   const raycaster = useMemo(() => new THREE.Raycaster(), [])
   const tmp = useMemo(
@@ -1511,6 +1616,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     for (const pair of DISTRIBUTE.pairs) {
       const other = itemId === pair.tool ? pair.target : itemId === pair.target ? pair.tool : null
       if (!other || !pair.ready() || !ITEMS.has(other)) continue
+      if (PORTA.filter) continue // sudah tertutup filter, alat lain tidak bisa
       if (raycaster.intersectObject(ITEMS.get(other).group(), true).length > 0) {
         return { otherId: other, pair }
       }
@@ -1639,8 +1745,14 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     HOPPER.grams = 0
     PORTA.grams = 0   // TAMBAH
     PORTA.smooth = 0
+    PORTA.level = 0
+    PORTA.packed = 0
+    PORTA.filter = false
     GRIND.on = false  // TAMBAH
     GRIND.loss = null
+    BREW.on = false
+    CUP.level = 0
+    CUP.coffee = 0
     if (DOCKS[itemId]) DOCKS[itemId].at = 'machine1'
   }, [resetKey, invalidate])
 
@@ -1658,7 +1770,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       didPour = false
       if (e.button !== 0 || !held.current) return
       // mode urai: tahan klik di portafilter = weiss mengaduk
-      if (uiState.pair?.tool === 'weiss' && itemId === uiState.pair.target) {
+      if (uiState.pair && itemId === uiState.pair.target) {
         if (uiState.busy) return
         setPointer(e.clientX, e.clientY)
         raycaster.setFromCamera(pointer.current, camera)
@@ -1693,6 +1805,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       }
     }
     const pUp = () => {
+      if (STIR.on) invalidate() // supaya tekanan berikutnya bisa mulai dari awal
       STIR.on = false
       clearTimeout(pourTimer)
       pourStart = null
@@ -1798,13 +1911,52 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     const base = info.current
     if (!g || !base) return
     const d = Math.min(delta, 0.05)
+    // filter terpasang: animasi lalu menempel di portafilter
+    if (itemId === 'filter' && PORTA.filter && STIR_REF.powder && ITEMS.has('porta')) {
+      if (!fit.current) fit.current = { t: 0, from: cur.current.clone(), fromQ: quat.current.clone() }
+      const f = fit.current
+      const S = STIR_TMP
+      const p = STIR_REF.powder
+      ITEMS.get('porta').group().getWorldQuaternion(S.q)
+      p.getWorldPosition(S.p)
+      S.up.set(0, 1, 0).applyQuaternion(S.q)
+
+      const s = FILTER_FIT.scale
+      const seat = tmp.t
+        .copy(S.p)
+        .addScaledVector(S.up, p.scale.y / 2 + base.size.y * s * (0.5 + FILTER_FIT.gap))
+        .sub(base.center)
+      const above = tmp.v.copy(seat).addScaledVector(S.up, base.size.x * FILTER_FIT.lift)
+
+      if (f.t < 1) {
+        f.t = Math.min(1, f.t + d / FILTER_FIT.duration)
+        invalidate()
+      }
+      const toAbove = easeInOut(Math.min(1, f.t * 2))
+      const down = easeInOut(Math.max(0, f.t * 2 - 1))
+      if (f.t < 0.5) cur.current.lerpVectors(f.from, above, toAbove)
+      else cur.current.lerpVectors(above, seat, down)
+
+      quat.current.slerpQuaternions(f.fromQ, S.q, toAbove)
+      goal.current.copy(cur.current)
+      g.quaternion.copy(quat.current)
+      g.scale.setScalar(THREE.MathUtils.lerp(1, s, toAbove))
+      tmp.c.copy(base.center).multiplyScalar(g.scale.x).applyQuaternion(quat.current)
+      g.position.copy(base.center).add(cur.current).sub(tmp.c)
+      return
+    }
+    fit.current = null
+    g.scale.setScalar(1)
     let tiltAngle = 0
     const pair = uiState.pair
     const role =
       held.current && pair ? (itemId === pair.target ? 'target' : itemId === pair.tool ? 'tool' : null) : null
     const insp = uiState.inspecting && held.current && role !== 'tool' // weiss tidak ikut pose "lihat"
     const toolDist = role === 'tool' ? INSPECT.planeDist * DISTRIBUTE.toolDist : 0
-    const stirring = role === 'tool' && STIR.on && !!STIR_REF.powder && ITEMS.has(pair.target)
+    const holding = role === 'tool' && STIR.on && !!STIR_REF.powder && ITEMS.has(pair.target)
+    const stirring = holding && pair.tool === 'weiss'
+    const leveling = holding && pair.tool === 'distribution'
+    const pressing = holding && pair.tool === 'tamp'
 
     // saat melihat tutup, yang dipusatkan dan diputar adalah tutupnya
     const viewingLid = insp && !!lidScenes && !lidOn.current && view.current === 'lid'
@@ -1912,7 +2064,68 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         PORTA.smooth = Math.min(1, PORTA.smooth + d / (Math.max(PORTA.grams, 0.1) * STIR.secPerGram))
       }
     }
-    const dampPos = stirring ? STIR.damp : PICK.damp
+
+    if (leveling) {
+      const S = STIR_TMP
+      const p = STIR_REF.powder
+      ITEMS.get(pair.target).group().getWorldQuaternion(S.q)
+      p.getWorldPosition(S.p)
+      S.up.set(0, 1, 0).applyQuaternion(S.q)
+
+      // diam di tengah, tepat di atas bubuk
+      S.p.addScaledVector(S.up, p.scale.y / 2 + base.size.y * (0.5 + LEVEL.gap))
+      goal.current.copy(S.p).sub(base.center)
+
+      // waktu baru dihitung kalau alat sudah sampai
+      const arrived = cur.current.distanceTo(goal.current) < base.size.y * 0.3
+      if (arrived) {
+        STIR.t += d
+        if (PORTA.level < 1) {
+          const duration = (Math.max(PORTA.grams, 0.1) * STIR.secPerGram) / LEVEL.speedUp
+          PORTA.level = Math.min(1, PORTA.level + d / duration)
+          invalidate()
+        }
+      }
+
+      // ikut arah portafilter, berputar di sumbu tegaknya
+      S.flip.setFromAxisAngle(UP, STIR.t * LEVEL.spin)
+      tmp.qp.setFromAxisAngle(STIR_AXIS, THREE.MathUtils.degToRad(LEVEL.flipDeg))
+      tmp.qt.copy(S.q).multiply(S.flip).multiply(tmp.qp)
+    }
+
+    if (itemId === 'tamp') {
+      const handle = scenes[0] // tamp1 = gagang
+      if (handle.userData.baseY === undefined) handle.userData.baseY = handle.position.y
+      let push = 0
+
+      if (pressing) {
+        const S = STIR_TMP
+        const p = STIR_REF.powder
+        ITEMS.get(pair.target).group().getWorldQuaternion(S.q)
+        p.getWorldPosition(S.p)
+        S.up.set(0, 1, 0).applyQuaternion(S.q)
+        S.p.addScaledVector(S.up, p.scale.y / 2 + base.size.y * (0.5 + TAMP.gap))
+        goal.current.copy(S.p).sub(base.center)
+        tmp.qt.copy(S.q)
+
+        // mulai menekan setelah tamp sampai di atas bubuk
+        const arrived = cur.current.distanceTo(goal.current) < base.size.y * 0.05
+        if (pressT.current > 0 || arrived) {
+          if (pressT.current < 1) {
+            pressT.current = Math.min(1, pressT.current + d / TAMP.duration)
+            invalidate()
+          }
+          push = Math.sin(pressT.current * Math.PI) // turun lalu naik, sekali
+          // hanya bisa bertambah, jadi tekanan berikutnya tidak mengurangi lagi
+          PORTA.packed = Math.max(PORTA.packed, Math.min(1, pressT.current * 2))
+        }
+      } else {
+        pressT.current = 0
+      }
+
+      handle.position.y = handle.userData.baseY - base.size.y * TAMP.travel * push
+    }
+    const dampPos = stirring || leveling || pressing ? STIR.damp : PICK.damp
 
     const damp = pouring ? POUR.damp : PICK.damp
 
@@ -1952,6 +2165,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         document.body.style.cursor = ''
       }}
       onClick={(e) => {
+        if (itemId === 'filter' && PORTA.filter) return // klik tembus ke portafilter
         if (uiState.bean || performance.now() - lastBeanAt < 300) return
         if (performance.now() - dropAt.current < 300) return
         const at = DOCKS[itemId]?.at
@@ -1981,8 +2195,63 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
   )
 }
 
+function buildCupLiquid(mug) {
+  mug.updateWorldMatrix(true, true)
+  const box = new THREE.Box3().setFromObject(mug)
+  const size = box.getSize(new THREE.Vector3())
+
+  // ambil titik-titik di bibir mug (5% paling atas)
+  const rim = new THREE.Box3()
+  const v = new THREE.Vector3()
+  mug.traverse((o) => {
+    if (!o.isMesh) return
+    const pos = o.geometry.attributes.position
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld)
+      if (v.y > box.max.y - size.y * 0.05) rim.expandByPoint(v)
+    }
+  })
+  const c = rim.getCenter(new THREE.Vector3())
+  const rimSize = rim.getSize(new THREE.Vector3())
+
+  const mesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(1, 1, 1, 32),
+    new THREE.MeshStandardMaterial({ roughness: 0.15, transparent: true })
+  )
+  const r = Math.min(rimSize.x, rimSize.z) * CUP_FILL.radius
+  mesh.scale.set(r, 0.001, r)
+  mesh.userData.floor = box.min.y + size.y * CUP_FILL.floor
+  mesh.userData.depth = size.y * (CUP_FILL.max - CUP_FILL.floor)
+  mesh.position.set(c.x + size.x * CUP_FILL.x, mesh.userData.floor, c.z + size.z * CUP_FILL.z)
+  mesh.raycast = NO_RAYCAST
+  mesh.visible = false
+  return mesh
+}
+
 function Mug(props) {
-  return <Pickable url={MUG_URL} {...props} />
+  const { scene } = useGLTF(MUG_URL)
+  const liquid = useMemo(() => buildCupLiquid(scene), [scene])
+  const scenes = useMemo(() => [scene, liquid], [scene, liquid])
+  const colors = useMemo(
+    () => [new THREE.Color(BREW.waterColor), new THREE.Color(BREW.coffeeColor)],
+    []
+  )
+
+  useEffect(() => {
+    BREW_REF.cup = liquid
+  }, [liquid])
+
+  useFrame(() => {
+    const h = liquid.userData.depth * CUP.level
+    liquid.visible = CUP.level > 0
+    liquid.scale.y = Math.max(h, 0.001)
+    liquid.position.y = liquid.userData.floor + h / 2
+    const mix = CUP.level > 0 ? CUP.coffee / CUP.level : 0 // porsi kopi di dalam mug
+    liquid.material.color.lerpColors(colors[0], colors[1], mix)
+    liquid.material.opacity = 0.5 + 0.5 * mix
+  })
+
+  return <PickableCore scenes={scenes} {...props} />
 }
 
 const SCALES_DISPLAY = {
@@ -2371,12 +2640,14 @@ function buildSmoothLayer(material) {
     y = y * SMOOTH_BUMP.amp + Math.sin(x * 9 + 1.3) * Math.sin(z * 8 + 0.7) * SMOOTH_BUMP.noise
     const edge = Math.hypot(x, z)
     y *= 1 - THREE.MathUtils.smoothstep(edge, 0.85, 1) // tepi tetap rata
-    pos.setY(i, 0.505 + Math.max(0, y))
+    pos.setY(i, Math.max(0, y))
   }
   topGeo.computeVertexNormals()
   const top = new THREE.Mesh(topGeo, material)
+  top.position.y = 0.505
 
   const group = new THREE.Group()
+  group.userData.top = top   // TAMBAH di sini
   group.add(side, top)
   group.traverse((o) => {
     o.raycast = NO_RAYCAST
@@ -2397,6 +2668,8 @@ function buildPortaPowder(porta) {
   mesh.scale.set(r, 0.001, r)
   mesh.userData.floor = box.min.y + size.y * PORTA_POWDER.floor
   mesh.userData.depth = size.y * PORTA_POWDER.depth
+  mesh.userData.width = size.x
+  mesh.userData.bottom = box.min.y
   mesh.position.set(c.x, mesh.userData.floor, box.min.z + size.x * PORTA_POWDER.back)
   mesh.raycast = NO_RAYCAST
   mesh.visible = false
@@ -2408,7 +2681,9 @@ function buildPortaPowder(porta) {
     opacity: 0,
     side: THREE.DoubleSide,
   })
-  mesh.add(buildSmoothLayer(smoothMat))
+  const smooth = buildSmoothLayer(smoothMat)
+  mesh.add(smooth)
+  mesh.userData.top = smooth.userData.top
   mesh.userData.smoothMat = smoothMat
   return mesh
 }
@@ -2427,11 +2702,15 @@ function Model(props) {
   }, [powder])
 
   useFrame(() => {
-    const h = powder.userData.depth * Math.min(1, PORTA.grams / PORTA_POWDER.full)
+    const h =
+      powder.userData.depth *
+      Math.min(1, PORTA.grams / PORTA_POWDER.full) *
+      (1 - TAMP.compress * PORTA.packed)
     powder.visible = PORTA.grams > 0
     powder.scale.y = Math.max(h, 0.001)
     powder.position.y = powder.userData.floor + h / 2
-    powder.userData.smoothMat.opacity = PORTA.smooth
+    powder.userData.smoothMat.opacity = PORTA.smooth   // KEMBALIKAN
+    powder.userData.top.scale.y = Math.max(0.001, 1 - PORTA.level)
   })
 
   return <PickableCore scenes={scenes} {...props} />
@@ -2485,6 +2764,8 @@ function GrindFx() {
       const total = PORTA.grams + added
       PORTA.smooth = total > 0 ? (PORTA.smooth * PORTA.grams) / total : 0 // bubuk baru masih bergumpal
       PORTA.grams = total
+      PORTA.level = 0
+      PORTA.packed = 0
     }
 
     if (HOPPER.grams <= 0) {
@@ -2520,6 +2801,84 @@ function GrindFx() {
       mesh.setMatrixAt(i, dummy.matrix)
     }
     mesh.instanceMatrix.needsUpdate = true
+    invalidate()
+  })
+
+  return <primitive object={mesh} />
+}
+
+function BrewFx() {
+  const invalidate = useThree((s) => s.invalidate)
+  const time = useRef(0)
+  const dummy = useMemo(() => new THREE.Object3D(), [])
+  const tip = useMemo(() => new THREE.Vector3(), [])
+  const mesh = useMemo(() => {
+    const m = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(1, 8, 6),
+      new THREE.MeshStandardMaterial({ roughness: 0.15, transparent: true }),
+      BREW.count
+    )
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+    m.raycast = NO_RAYCAST
+    m.frustumCulled = false
+    m.visible = false
+    return m
+  }, [])
+
+  useFrame((_, delta) => {
+    const p = STIR_REF.powder
+    mesh.visible = BREW.on && !!p
+    if (!mesh.visible) return
+    const d = Math.min(delta, 0.05)
+    time.current += d
+    BREW.t += d
+
+    const hasPorta = DOCKS.porta.at === 'machine1'
+    const hasCup = DOCKS.mug1.at === 'machine1' && !!BREW_REF.cup
+    const isCoffee = hasPorta && PORTA.grams > 0
+
+    mesh.material.color.set(isCoffee ? BREW.coffeeColor : BREW.waterColor)
+    mesh.material.opacity = isCoffee ? 0.95 : 0.55
+
+    if (hasCup) {
+      const add = Math.min(d / BREW.duration, 1 - CUP.level)
+      CUP.level += add
+      if (isCoffee) CUP.coffee += add
+    }
+
+    const W = p.userData.width
+    const x = p.position.x + W * BREW.headX
+    const z = p.position.z + W * BREW.headZ
+    const y0 = hasPorta
+      ? p.userData.bottom + W * BREW.spoutY
+      : p.userData.floor + W * BREW.headY
+    const y1 = hasCup
+      ? BREW_REF.cup.localToWorld(tip.set(0, 0.5, 0)).y // permukaan cairan di mug
+      : p.userData.bottom - W * BREW.end
+    const size = W * BREW.drop
+
+    mesh.count = hasPorta ? BREW.count : BREW.dripCount
+    for (let i = 0; i < mesh.count; i++) {
+      const t = (time.current * BREW.speed + i / mesh.count) % 1
+      const side = hasPorta ? (i % 2 ? 1 : -1) : 0 // dua corong
+      const open = Math.min(1, t / BREW.splitAt)
+      dummy.position.set(
+        x + side * W * BREW.spread * open + Math.sin(i * 12.9) * size * 0.4,
+        y0 + (y1 - y0) * t * (0.4 + 0.6 * t),
+        z + Math.cos(i * 7.3) * size * 0.4
+      )
+      dummy.scale.set(size, size * (hasPorta ? 3 : 1.6), size)
+      dummy.updateMatrix()
+      mesh.setMatrixAt(i, dummy.matrix)
+    }
+    mesh.instanceMatrix.needsUpdate = true
+
+    if (BREW.t >= BREW.duration) {
+      BREW.on = false
+      mesh.visible = false
+      refresh()
+      return
+    }
     invalidate()
   })
 
@@ -3131,6 +3490,7 @@ export default function Hero() {
   useEffect(() => {
     if (!isMove) {
       GRIND.on = false // TAMBAH
+      BREW.on = false
       setUI({ menu: null, focus: null, bean: false })
     }
   }, [isMove])
@@ -3175,7 +3535,7 @@ export default function Hero() {
               <Mug itemId="mug1" mode={mode} resetKey={resetKey} />
               <Mug2 itemId="mug2" mode={mode} resetKey={resetKey} />
               <Scales itemId="scales" mode={mode} resetKey={resetKey} />
-              <Filter mode={mode} resetKey={resetKey} />
+              <Filter itemId="filter" mode={mode} resetKey={resetKey} />
               <MilkCup mode={mode} resetKey={resetKey} />
               <Distribution itemId="distribution" mode={mode} resetKey={resetKey} />
               <MiniTable />
@@ -3183,7 +3543,7 @@ export default function Hero() {
 
               <Milk mode={mode} resetKey={resetKey} />
 
-              <TampPickable mode={mode} resetKey={resetKey} />
+              <TampPickable itemId="tamp" mode={mode} resetKey={resetKey} />
 
               <JarPickable itemId="jar1" mode={mode} resetKey={resetKey} />
               <JarSet itemId="jar2" mode={mode} resetKey={resetKey} />
@@ -3211,6 +3571,7 @@ export default function Hero() {
             </group>
             <CameraRig targetRef={focusRef} mode={mode} />
             <GrindFx /> 
+            <BrewFx />
             <MenuAnchor />
             <InspectDim />
             <Environment preset="apartment" environmentIntensity={0.65} />
@@ -3295,6 +3656,8 @@ export default function Hero() {
       onClick={() => {
         PORTA.grams = 0
         PORTA.smooth = 0
+        PORTA.level = 0
+        PORTA.packed = 0
         refresh()
       }}
       className="whitespace-nowrap rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur disabled:opacity-40"
@@ -3302,6 +3665,30 @@ export default function Hero() {
       Kosongkan portafilter ({PORTA.grams.toFixed(1)} g)
     </button>
   )}
+
+  {ui.inspecting && ui.item === 'porta' && PORTA.filter && (
+    <button
+      type="button"
+      onClick={removeFilter}
+      className="whitespace-nowrap rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
+    >
+      Lepaskan filter
+    </button>
+  )}
+
+    {ui.inspecting && ui.item === 'mug1' && CUP.level > 0 && (
+      <button
+        type="button"
+        onClick={() => {
+          CUP.level = 0
+          CUP.coffee = 0
+          refresh()
+        }}
+        className="whitespace-nowrap rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
+      >
+        Kosongkan mug
+      </button>
+    )}
 
   {ui.inspecting && ui.jar && ui.jar.lidOn && (
     <button
