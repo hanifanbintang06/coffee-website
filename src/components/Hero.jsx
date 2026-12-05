@@ -524,6 +524,202 @@ const LEVEL = {
 }
 
 const STIR_REF = { powder: null }
+
+const MILK_POUR = {
+  on: false,
+  from: new THREE.Vector3(), // titik keluar susu
+  tilt: 60,        // kemiringan karton (derajat)
+  side: 0.6,       // mulut karton ke kanan dari tengah cup, x radius cairan
+  height: 0.35,    // mulut karton di atas bibir cup, x kedalaman cup
+  duration: 6,     // detik dari kosong sampai hampir penuh
+  zoomOut: 1.7,    // makin besar, tampilan makin jauh
+  toolDist: 0.85,  // jarak susu saat dipegang (harus di bawah 1)
+  drop: 0.07,      // tebal aliran, x radius cairan
+  count: 70,
+  speed: 1.8,
+}
+const MILK_CUP = { level: 0 } // 0 kosong, 1 hampir penuh
+const MILK_FILL = {
+  color: '#f7f3ea',
+  floor: 0.08,  // dasar susu, x tinggi cup
+  max: 0.88,    // tinggi maksimal (hampir penuh)
+  radius: 0.48,  // x lebar dasar cup
+}
+const MILK_REF = { liquid: null }
+
+const STEAM = {
+  on: false,
+  holding: false,
+  heat: 0,        // sudah berapa detik susu dikukus
+  duration: 15,
+  insert: 0.5,    // kedalaman ujung pipa dari bibir cup, x tinggi cup
+  yaw: 90,        // putaran cup (derajat), bagian lancip ke arah mesin
+  tilt: 1,        // 1 = semiring pipa, 0 = tegak
+  wall: 0.7,     // 0 = ujung pipa di tengah, makin besar makin nempel dinding
+  wallAngle: 180,   // putar posisi sentuhan di sekeliling dinding (derajat)
+  puffs: 18,
+  size: 0.5,      // besar gumpalan uap, x radius susu
+  length: 1.8,    // jauh uap bergerak, x radius susu
+  opacity: 0.35,
+  speed: 0.8,
+}
+
+const LATTE = {
+  on: false,
+  from: new THREE.Vector3(),
+  tilt: 55,       // kemiringan milk cup (derajat)
+  side: 0.7,      // corot ke kanan dari tengah mug, x radius cairan mug
+  height: 0.15,   // corot di atas bibir mug, x tinggi mug
+  duration: 8,    // detik untuk mengisi mug dari kosong sampai penuh
+  color: '#B98A62', // warna latte
+  fullAt: 0.37,
+  to: new THREE.Vector3(), // titik jatuh susu
+}
+
+const ART = {
+  startAt: 0.67,   // isi mug saat susu mulai jadi foam
+  seconds: 12,     // total waktu tuang foam
+  flow: 0.08,      // kecepatan bulatan foam membesar
+  start: 0.08,     // ukuran awal bulatan (1 = radius mug)
+  newDist: 0.16,   // geser sejauh ini = lapisan baru
+  pullSpeed: 1.2,  // gerakan lebih cepat dari ini = tarikan
+  pullWidth: 0.16, // lebar area yang ikut tertarik
+  pullPower: 0.65, // kekuatan tarikan
+  smooth: 18,      // kehalusan gerak titik tuang
+  height: 0.3,     // tinggi corot di atas permukaan, x tinggi mug
+  limit: 0.85,     // batas area tuang
+  color: '#fbf6ec',
+  blobs: [], current: null, last: null,
+  point: new THREE.Vector2(), target: new THREE.Vector2(),
+  wait: false, ready: false, dirty: false,
+}
+
+function createArtDisc() {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 512
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.SRGBColorSpace
+  const geo = new THREE.CircleGeometry(1, 64)
+  geo.rotateX(-Math.PI / 2)
+  const disc = new THREE.Mesh(
+    geo,
+    new THREE.MeshStandardMaterial({
+      map: texture, transparent: true, depthWrite: false, roughness: 0.6,
+      polygonOffset: true, polygonOffsetFactor: -2,
+    })
+  )
+  disc.position.y = 0.503
+  disc.renderOrder = 1
+  disc.raycast = NO_RAYCAST
+  disc.visible = false
+  disc.userData = { ctx: canvas.getContext('2d'), texture, size: canvas.width }
+  return disc
+}
+
+function drawArt(disc) {
+  const { ctx, texture, size } = disc.userData
+  ctx.clearRect(0, 0, size, size)
+  ctx.fillStyle = ART.color
+  ctx.strokeStyle = LATTE.color
+  ctx.lineWidth = size * 0.012
+  ART.blobs.forEach((b) => {
+    ctx.beginPath()
+    b.pts.forEach(([x, z]) => ctx.lineTo(((x + 1) / 2) * size, ((z + 1) / 2) * size))
+    ctx.closePath()
+    ctx.fill()
+    ctx.stroke()
+  })
+  texture.needsUpdate = true
+}
+
+// foam baru di (x, z) mendorong semua foam lama
+function spreadFoam(x, z, area) {
+  ART.blobs.forEach((b) =>
+    b.pts.forEach((p) => {
+      const dx = p[0] - x
+      const dz = p[1] - z
+      const k = Math.sqrt(1 + area / Math.max(dx * dx + dz * dz, 1e-4))
+      p[0] = x + dx * k
+      p[1] = z + dz * k
+    })
+  )
+}
+
+// tarikan cepat menyeret foam yang dilewati
+function pullFoam(a, x, z) {
+  const mx = x - a.x
+  const mz = z - a.z
+  const len2 = mx * mx + mz * mz
+  ART.blobs.forEach((b) =>
+    b.pts.forEach((p) => {
+      const t = THREE.MathUtils.clamp(((p[0] - a.x) * mx + (p[1] - a.z) * mz) / len2, 0, 1)
+      const d = Math.hypot(p[0] - a.x - mx * t, p[1] - a.z - mz * t)
+      const w = Math.exp(-(d * d) / (2 * ART.pullWidth ** 2)) * ART.pullPower
+      p[0] += mx * w
+      p[1] += mz * w
+    })
+  )
+}
+
+// jaga tetap di dalam mug dan tambah titik di sisi yang meregang
+function tidyFoam() {
+  ART.blobs.forEach((b) => {
+    const out = []
+    b.pts.forEach((p, i) => {
+      const q = b.pts[(i + 1) % b.pts.length]
+      const r = Math.hypot(p[0], p[1])
+      if (r > 0.97) {
+        p[0] *= 0.97 / r
+        p[1] *= 0.97 / r
+      }
+      out.push(p)
+      if (out.length < 500 && Math.hypot(q[0] - p[0], q[1] - p[1]) > 0.07) {
+        out.push([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2])
+      }
+    })
+    b.pts = out
+  })
+}
+
+function pourFoam(x, z, d, flowing) {
+  const a = ART.last
+  const speed = a ? Math.hypot(x - a.x, z - a.z) / d : 0
+  if (speed > ART.pullSpeed) {
+    pullFoam(a, x, z)
+    ART.current = null
+  } else if (flowing) {
+    const c = ART.current
+    if (!c || Math.hypot(x - c.x, z - c.z) > ART.newDist) {
+      spreadFoam(x, z, ART.start ** 2)
+      const pts = Array.from({ length: 72 }, (_, i) => {
+        const t = (i / 72) * Math.PI * 2
+        return [x + Math.cos(t) * ART.start, z + Math.sin(t) * ART.start]
+      })
+      ART.current = { x, z }
+      ART.blobs.push({ pts })
+    } else {
+      spreadFoam(c.x, c.z, d * ART.flow)
+    }
+  }
+  ART.last = { x, z }
+  tidyFoam()
+  ART.dirty = true
+}
+
+const PIPE_REF = { tip: null, box: null }
+
+const steamActions = () => [
+  {
+    label: STEAM.on ? 'Hentikan uap' : 'Kukus susu',
+    bottom: true,
+    run: () => {
+      STEAM.on = !STEAM.on
+      STEAM.holding = false
+      refresh()
+    },
+  },
+]
+
 const STIR_AXIS = new THREE.Vector3(0, 0, 1)
 const STIR_TMP = {
   q: new THREE.Quaternion(),
@@ -566,13 +762,16 @@ const BREW = {
   speed: 1.6,     // kecepatan jatuh
 }
 
-const CUP = { level: 0, coffee: 0 } // level: 0 kosong, 1 tinggi maksimal
+const CUP = { level: 0, coffee: 0, milk: 0 }
+
 const CUP_FILL = {
   floor: 0.2,  // dasar cairan, x tinggi mug
   max: 0.5,     // TINGGI MAKSIMAL cairan, x tinggi mug
   radius: 0.42, // x lebar mug
   x: -0.07,         // negatif = menjauh dari gagang
   z: 0,
+  latte: 0.92,      // tinggi maksimal setelah ditambah susu, x tinggi mug
+  radiusTop: 0.44,  // lebar permukaan saat penuh, x lebar mug
 }
 const BREW_REF = { cup: null }
 
@@ -638,6 +837,18 @@ const DISTRIBUTE = {
       label: 'Letakan filter',
       ready: () => PORTA_STATUS.tampDone,
       run: () => placeFilter(),
+    },
+    {
+      tool: 'milk',
+      target: 'milkcup',
+      label: 'Tuang susu',
+      ready: () => true,
+    },
+    {
+      tool: 'milkcup',
+      target: 'mug1',
+      label: 'Tuang latte',
+      ready: () => STEAM.heat >= STEAM.duration && MILK_CUP.level > 0 && CUP.coffee > 0,
     },
   ],
 }
@@ -746,7 +957,7 @@ function openMachineMenu(id, holding = false, extra = []) {
     ...(holding ? [] : takeActions(id)),
   ]
   if (id === 'machine2') actions.push(lidAction(), ...emptyActions())
-  if (id === 'machine1') actions.push(...brewActions())
+  if (id === 'machine1') actions.push(...brewActions(), ...steamActions())
   setUI({ menu: { anchor, actions } })
 }
 
@@ -761,7 +972,7 @@ function openFocusMenu(machineId, holding = false, itemId) {
     actions.push(placeAction(itemId, machineId))
   }
   if (machineId === 'machine2') actions.push(lidAction(), ...emptyActions())
-  if (machineId === 'machine1') actions.push(...brewActions())
+  if (machineId === 'machine1') actions.push(...brewActions(), ...steamActions())
   if (!actions.length) return
   setUI({ menu: { anchor: machineBox(machineId).anchor, actions } })
 }
@@ -1616,7 +1827,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     for (const pair of DISTRIBUTE.pairs) {
       const other = itemId === pair.tool ? pair.target : itemId === pair.target ? pair.tool : null
       if (!other || !pair.ready() || !ITEMS.has(other)) continue
-      if (PORTA.filter) continue // sudah tertutup filter, alat lain tidak bisa
+      if (pair.target === 'porta' && PORTA.filter) continue
       if (raycaster.intersectObject(ITEMS.get(other).group(), true).length > 0) {
         return { otherId: other, pair }
       }
@@ -1748,6 +1959,13 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     PORTA.level = 0
     PORTA.packed = 0
     PORTA.filter = false
+    MILK_CUP.level = 0
+    MILK_POUR.on = false
+    STEAM.on = false
+    STEAM.holding = false
+    STEAM.heat = 0
+    CUP.milk = 0
+    LATTE.on = false
     GRIND.on = false  // TAMBAH
     GRIND.loss = null
     BREW.on = false
@@ -1769,6 +1987,8 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     const pDown = (e) => {
       didPour = false
       if (e.button !== 0 || !held.current) return
+      if (uiState.pair && itemId === uiState.pair.tool) setPointer(e.clientX, e.clientY)
+
       // mode urai: tahan klik di portafilter = weiss mengaduk
       if (uiState.pair && itemId === uiState.pair.target) {
         if (uiState.busy) return
@@ -1789,6 +2009,17 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       } else if (itemId === POUR.guest && LID2.open && POUR_STATE.grams > 0 && findMachine() === 'machine2') {
         start = startHopperPour // mug2 ke corong
       }
+
+      if (!start && itemId === 'milkcup' && STEAM.on && MILK_CUP.level > 0 && PIPE_REF.box) {
+        raycaster.setFromCamera(pointer.current, camera)
+        if (raycaster.ray.intersectsBox(PIPE_REF.box)) {
+          start = () => {
+            STEAM.holding = true
+            invalidate()
+          }
+        }
+      }
+
       if (!start) return
 
       pourStart = { x: e.clientX, y: e.clientY }
@@ -1813,6 +2044,10 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         stopPour()
         invalidate()
       }
+      if (itemId === 'milkcup' && STEAM.holding) {
+        STEAM.holding = false
+        invalidate()
+      }
     }
     const noMenu = (e) => e.preventDefault() // cegah menu tahan-lama di HP
 
@@ -1823,7 +2058,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     window.addEventListener('pointercancel', pUp)
 
     const onMove = (e) => {
-      if (e.pointerType !== 'mouse' || !held.current) return // "|| uiState.menu" dihapus
+      if ((e.pointerType !== 'mouse' && !STIR.on) || !held.current) return
       setPointer(e.clientX, e.clientY)
       invalidate()
     }
@@ -1952,7 +2187,9 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     const role =
       held.current && pair ? (itemId === pair.target ? 'target' : itemId === pair.tool ? 'tool' : null) : null
     const insp = uiState.inspecting && held.current && role !== 'tool' // weiss tidak ikut pose "lihat"
-    const toolDist = role === 'tool' ? INSPECT.planeDist * DISTRIBUTE.toolDist : 0
+    const toolDist = role === 'tool'
+      ? INSPECT.planeDist * (pair.tool.startsWith('milk') ? MILK_POUR.toolDist : DISTRIBUTE.toolDist)
+      : 0
     const holding = role === 'tool' && STIR.on && !!STIR_REF.powder && ITEMS.has(pair.target)
     const stirring = holding && pair.tool === 'weiss'
     const leveling = holding && pair.tool === 'distribution'
@@ -1972,7 +2209,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
         const fov = THREE.MathUtils.degToRad(camera.fov)
         const half = Math.tan(fov / 2) * Math.min(1, camera.aspect)
         const fill = IS_TOUCH ? (PICK.inspectFillMobile ?? PICK.inspectFill) : PICK.inspectFill
-        const dist = radius / (half * fill)
+        const dist = (radius / (half * fill)) * (pair?.tool.startsWith('milk') ? MILK_POUR.zoomOut : 1)
         camera.getWorldDirection(tmp.v)
         tmp.t.copy(camera.position).addScaledVector(tmp.v, dist)
         goal.current.set(tmp.t.x - i.center.x, tmp.t.y - i.center.y, tmp.t.z - i.center.z)
@@ -2125,7 +2362,148 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
 
       handle.position.y = handle.userData.baseY - base.size.y * TAMP.travel * push
     }
-    const dampPos = stirring || leveling || pressing ? STIR.damp : PICK.damp
+
+        let milkFlow = false
+    const milking =
+      role === 'tool' && pair.tool === 'milk' && STIR.on &&
+      ITEMS.has(pair.target) && !!MILK_REF.liquid && !!lidInfo.current
+    if (milking) {
+      const L = MILK_REF.liquid
+      const cup = ITEMS.get(pair.target).group()
+      cup.updateWorldMatrix(true, false)
+      const mouth = cup.localToWorld(tmp.t.copy(L.userData.rim))
+      mouth.x += L.userData.radius * MILK_POUR.side
+      mouth.y += L.userData.depth * MILK_POUR.height
+
+      // tutup menghadap kiri, lalu karton dimiringkan ke arah cup
+      tmp.qt.setFromAxisAngle(TILT_AXIS, THREE.MathUtils.degToRad(MILK_POUR.tilt))
+      tmp.qp.setFromAxisAngle(UP, -Math.PI / 2)
+      tmp.qt.multiply(tmp.qp)
+
+      // posisikan bagian tutup tepat di titik tuang
+      tmp.v.copy(lidInfo.current.center).sub(base.center).applyQuaternion(tmp.qt)
+      goal.current.copy(mouth).sub(base.center).sub(tmp.v)
+
+      const arrived =
+        cur.current.distanceTo(goal.current) < base.size.y * 0.05 &&
+        quat.current.angleTo(tmp.qt) < 0.15
+      if (arrived && !lidOn.current && MILK_CUP.level < 1) {
+        MILK_CUP.level = Math.min(1, MILK_CUP.level + d / MILK_POUR.duration)
+        milkFlow = true
+        invalidate()
+      }
+    }
+
+    const steaming =
+      itemId === 'milkcup' && held.current && STEAM.on && STEAM.holding &&
+      !!PIPE_REF.tip && !!MILK_REF.liquid
+        if (steaming) {
+      const L = MILK_REF.liquid.userData
+
+      // miring mengikuti pipa, lalu diputar supaya bagian lancip ke mesin
+      tmp.qp.setFromUnitVectors(UP, PIPE_REF.dir)
+      tmp.qt.identity().slerp(tmp.qp, STEAM.tilt)
+      const yaw = THREE.MathUtils.degToRad(STEAM.yaw)
+      tmp.qp.setFromAxisAngle(UP, yaw)
+      tmp.qt.multiply(tmp.qp)
+
+      // titik di dalam cup (dekat dinding) yang ditempelkan ke ujung pipa
+      tmp.v
+        .set(-PIPE_REF.dir.x, 0, -PIPE_REF.dir.z)
+        .normalize()
+        .applyAxisAngle(UP, THREE.MathUtils.degToRad(STEAM.wallAngle) - yaw)
+        .multiplyScalar(L.radius * STEAM.wall)
+        .add(L.rim)
+      tmp.v.y -= base.size.y * STEAM.insert
+
+      tmp.v.sub(base.center).applyQuaternion(tmp.qt)
+      goal.current.copy(PIPE_REF.tip).sub(base.center).sub(tmp.v)
+
+      if (STEAM.heat < STEAM.duration) {
+        if (cur.current.distanceTo(goal.current) < base.size.y * 0.08) STEAM.heat += d
+        invalidate()
+      }
+    }
+
+    let latteFlow = false
+    const latte =
+      role === 'tool' && pair.tool === 'milkcup' && STIR.on &&
+      ITEMS.has(pair.target) && !!BREW_REF.cup && !!MILK_REF.liquid
+    if (itemId === 'milkcup' && !latte) {
+      // klik dilepas
+      ART.last = null
+      ART.current = null
+      ART.wait = false
+      ART.ready = false
+    }
+    if (latte) {
+      const surf = BREW_REF.cup
+      const L = surf.userData
+      surf.updateWorldMatrix(true, false)
+      const ratio = THREE.MathUtils.lerp(1, CUP_FILL.radiusTop / CUP_FILL.radius, CUP.level)
+      const foam = CUP.level >= ART.startAt - 0.001
+      const mouth = tmp.t
+      surf.localToWorld(LATTE.to.set(0, 0.5, 0))
+
+      if (foam) {
+        // titik tuang mengikuti kursor di permukaan mug
+        raycaster.setFromCamera(pointer.current, camera)
+        tmp.v.set(0, 1, 0).transformDirection(surf.matrixWorld)
+        tmp.plane.setFromNormalAndCoplanarPoint(tmp.v, LATTE.to)
+        if (raycaster.ray.intersectPlane(tmp.plane, tmp.hit)) {
+          surf.worldToLocal(tmp.hit)
+          ART.target.set(tmp.hit.x / ratio, tmp.hit.z / ratio).clampLength(0, ART.limit)
+        }
+        if (!ART.last) ART.point.copy(ART.target)
+        else ART.point.lerp(ART.target, 1 - Math.exp(-ART.smooth * d))
+        surf.localToWorld(LATTE.to.set(ART.point.x * ratio, 0.5, ART.point.y * ratio))
+        mouth.copy(LATTE.to)
+        mouth.y += L.height * ART.height
+      } else {
+        const mug = ITEMS.get(pair.target).group()
+        mug.updateWorldMatrix(true, false)
+        mug.localToWorld(mouth.copy(L.rim))
+        mouth.x += L.radius * LATTE.side
+        mouth.y += L.height * LATTE.height
+      }
+
+      // corot menghadap kiri, lalu dimiringkan ke arah mug
+      tmp.qt.setFromAxisAngle(TILT_AXIS, THREE.MathUtils.degToRad(LATTE.tilt))
+      tmp.qp.setFromAxisAngle(UP, Math.PI)
+      tmp.qt.multiply(tmp.qp)
+      tmp.v.copy(MILK_REF.liquid.userData.spout).sub(base.center).applyQuaternion(tmp.qt)
+      goal.current.copy(mouth).sub(base.center).sub(tmp.v)
+
+      if (
+        cur.current.distanceTo(goal.current) < base.size.y * 0.15 &&
+        quat.current.angleTo(tmp.qt) < 0.2
+      ) {
+        ART.ready = true
+      }
+
+      const left = foam ? 1 - CUP.level : ART.startAt - CUP.level
+      const rate = foam ? (1 - ART.startAt) / ART.seconds : 1 / LATTE.duration
+      const add = ART.wait ? 0 : Math.max(0, Math.min(d * rate, left, MILK_CUP.level))
+      const flowing = ART.ready && add > 0
+
+      if (foam && !ART.wait) pourFoam(ART.point.x, ART.point.y, d, flowing)
+
+      if (flowing) {
+        CUP.level += add
+        CUP.milk += add
+        MILK_CUP.level -= add
+        if (MILK_CUP.level <= 0.001) {
+          MILK_CUP.level = 0
+          STEAM.heat = 0
+        }
+        latteFlow = true
+        // sampai 2/3: berhenti dulu, tunggu dilepas
+        if (!foam && CUP.level >= ART.startAt - 0.001) ART.wait = true
+      }
+      invalidate()
+    }
+
+    const dampPos = stirring || leveling || pressing || milking || steaming || latte ? STIR.damp : PICK.damp
 
     const damp = pouring ? POUR.damp : PICK.damp
 
@@ -2140,6 +2518,22 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
     g.quaternion.copy(quat.current)
     tmp.c.copy(i.center).applyQuaternion(quat.current)
     g.position.copy(i.center).add(cur.current).sub(tmp.c)
+
+    if (itemId === 'milk') {
+      MILK_POUR.on = milkFlow
+      if (milkFlow) {
+        g.updateWorldMatrix(true, false)
+        g.localToWorld(MILK_POUR.from.copy(lidInfo.current.center))
+      }
+    }
+
+    if (itemId === 'milkcup') {
+      LATTE.on = latteFlow
+      if (latteFlow) {
+        g.updateWorldMatrix(true, false)
+        g.localToWorld(LATTE.from.copy(MILK_REF.liquid.userData.spout))
+      }
+    }
 
     if (pouring) {
       POUR_STATE.ready =
@@ -2221,7 +2615,11 @@ function buildCupLiquid(mug) {
   const r = Math.min(rimSize.x, rimSize.z) * CUP_FILL.radius
   mesh.scale.set(r, 0.001, r)
   mesh.userData.floor = box.min.y + size.y * CUP_FILL.floor
-  mesh.userData.depth = size.y * (CUP_FILL.max - CUP_FILL.floor)
+  mesh.userData.depth = size.y * (CUP_FILL.latte - CUP_FILL.floor)
+  mesh.userData.radius = r
+  mesh.userData.height = size.y
+  mesh.userData.rim = new THREE.Vector3(c.x, box.max.y, c.z)
+  mesh.userData.base = mesh.geometry.attributes.position.array.slice()
   mesh.position.set(c.x + size.x * CUP_FILL.x, mesh.userData.floor, c.z + size.z * CUP_FILL.z)
   mesh.raycast = NO_RAYCAST
   mesh.visible = false
@@ -2230,10 +2628,14 @@ function buildCupLiquid(mug) {
 
 function Mug(props) {
   const { scene } = useGLTF(MUG_URL)
-  const liquid = useMemo(() => buildCupLiquid(scene), [scene])
+  const liquid = useMemo(() => {
+    const mesh = buildCupLiquid(scene)
+    mesh.add(createArtDisc())
+    return mesh
+  }, [scene])
   const scenes = useMemo(() => [scene, liquid], [scene, liquid])
   const colors = useMemo(
-    () => [new THREE.Color(BREW.waterColor), new THREE.Color(BREW.coffeeColor)],
+    () => [BREW.waterColor, BREW.coffeeColor, LATTE.color].map((c) => new THREE.Color(c)),
     []
   )
 
@@ -2246,9 +2648,34 @@ function Mug(props) {
     liquid.visible = CUP.level > 0
     liquid.scale.y = Math.max(h, 0.001)
     liquid.position.y = liquid.userData.floor + h / 2
-    const mix = CUP.level > 0 ? CUP.coffee / CUP.level : 0 // porsi kopi di dalam mug
-    liquid.material.color.lerpColors(colors[0], colors[1], mix)
-    liquid.material.opacity = 0.5 + 0.5 * mix
+
+    // mug melebar ke atas, jadi permukaan cairan ikut melebar
+    const ratio = THREE.MathUtils.lerp(1, CUP_FILL.radiusTop / CUP_FILL.radius, CUP.level)
+    const pos = liquid.geometry.attributes.position
+    const base = liquid.userData.base
+    for (let i = 0; i < pos.count; i++) {
+      const k = base[i * 3 + 1] > 0 ? ratio : 1
+      pos.setXYZ(i, base[i * 3] * k, base[i * 3 + 1], base[i * 3 + 2] * k)
+    }
+    pos.needsUpdate = true
+
+    const disc = liquid.children[0]
+    if (CUP.level <= 0 && ART.blobs.length) {
+      ART.blobs.length = 0
+      ART.dirty = true
+    }
+    disc.scale.set(ratio, 1, ratio)
+    disc.visible = ART.blobs.length > 0
+    if (ART.dirty) {
+      drawArt(disc)
+      ART.dirty = false
+    }
+
+    const noMilk = CUP.level - CUP.milk
+    const coffeeMix = noMilk > 0 ? CUP.coffee / noMilk : 0
+    const milkMix = CUP.level > 0 ? Math.min(1, CUP.milk / CUP.level / LATTE.fullAt) : 0
+    liquid.material.color.lerpColors(colors[0], colors[1], coffeeMix).lerp(colors[2], milkMix)
+    liquid.material.opacity = Math.max(0.5 + 0.5 * coffeeMix, milkMix > 0 ? 1 : 0)
   })
 
   return <PickableCore scenes={scenes} {...props} />
@@ -2550,8 +2977,61 @@ function Weiss(props) {
   return <Pickable url={WEISS_URL} {...props} />
 }
 
+function buildMilkLiquid(cup) {
+  cup.updateWorldMatrix(true, true)
+  const box = new THREE.Box3().setFromObject(cup)
+  const size = box.getSize(new THREE.Vector3())
+
+  // tengah dan lebar diambil dari dasar cup, supaya gagang dan corot tidak terhitung
+  const base = new THREE.Box3()
+  const v = new THREE.Vector3()
+  const spout = new THREE.Vector3(-Infinity, 0, 0)
+  cup.traverse((o) => {
+    if (!o.isMesh) return
+    const pos = o.geometry.attributes.position
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld)
+      if (v.x > spout.x) spout.copy(v) // titik paling kanan = ujung lancip
+      if (v.y < box.min.y + size.y * 0.1) base.expandByPoint(v)
+    }
+  })
+  const c = base.getCenter(new THREE.Vector3())
+  const baseSize = base.getSize(new THREE.Vector3())
+  const r = Math.min(baseSize.x, baseSize.z) * MILK_FILL.radius
+
+  const mesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(1, 1, 1, 32),
+    new THREE.MeshStandardMaterial({ color: MILK_FILL.color, roughness: 0.35 })
+  )
+  mesh.scale.set(r, 0.001, r)
+  mesh.userData.radius = r
+  mesh.userData.spout = spout
+  mesh.userData.floor = box.min.y + size.y * MILK_FILL.floor
+  mesh.userData.depth = size.y * (MILK_FILL.max - MILK_FILL.floor)
+  mesh.userData.rim = new THREE.Vector3(c.x, box.max.y, c.z)
+  mesh.position.set(c.x, mesh.userData.floor, c.z)
+  mesh.raycast = NO_RAYCAST
+  mesh.visible = false
+  return mesh
+}
+
 function MilkCup(props) {
-  return <Pickable url={MILKCUP_URL} {...props} />
+  const { scene } = useGLTF(MILKCUP_URL)
+  const liquid = useMemo(() => buildMilkLiquid(scene), [scene])
+  const scenes = useMemo(() => [scene, liquid], [scene, liquid])
+
+  useEffect(() => {
+    MILK_REF.liquid = liquid
+  }, [liquid])
+
+  useFrame(() => {
+    const h = liquid.userData.depth * MILK_CUP.level
+    liquid.visible = MILK_CUP.level > 0
+    liquid.scale.y = Math.max(h, 0.001)
+    liquid.position.y = liquid.userData.floor + h / 2
+  })
+
+  return <PickableCore scenes={scenes} {...props} />
 }
 
 function Mug2(props) {
@@ -2841,7 +3321,8 @@ function BrewFx() {
     mesh.material.opacity = isCoffee ? 0.95 : 0.55
 
     if (hasCup) {
-      const add = Math.min(d / BREW.duration, 1 - CUP.level)
+      const cap = (CUP_FILL.max - CUP_FILL.floor) / (CUP_FILL.latte - CUP_FILL.floor)
+      const add = Math.max(0, Math.min((d / BREW.duration) * cap, cap - CUP.level))
       CUP.level += add
       if (isCoffee) CUP.coffee += add
     }
@@ -2883,6 +3364,118 @@ function BrewFx() {
   })
 
   return <primitive object={mesh} />
+}
+
+function MilkFx() {
+  const invalidate = useThree((s) => s.invalidate)
+  const time = useRef(0)
+  const dummy = useMemo(() => new THREE.Object3D(), [])
+  const to = useMemo(() => new THREE.Vector3(), [])
+  const mesh = useMemo(() => {
+    const m = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(1, 8, 6),
+      new THREE.MeshStandardMaterial({ color: MILK_FILL.color, roughness: 0.35 }),
+      MILK_POUR.count
+    )
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+    m.raycast = NO_RAYCAST
+    m.frustumCulled = false
+    m.visible = false
+    return m
+  }, [])
+
+    useFrame((_, delta) => {
+    const L = LATTE.on ? BREW_REF.cup : MILK_REF.liquid // tujuan aliran
+    mesh.visible = (MILK_POUR.on || LATTE.on) && !!L
+    if (!mesh.visible) return
+    time.current += Math.min(delta, 0.05)
+    if (LATTE.on) to.copy(LATTE.to)
+    else L.localToWorld(to.set(0, 0.5, 0))
+    const from = LATTE.on ? LATTE.from : MILK_POUR.from
+    const size = MILK_REF.liquid.userData.radius * MILK_POUR.drop
+
+    for (let i = 0; i < MILK_POUR.count; i++) {
+      const t = (time.current * MILK_POUR.speed + i / MILK_POUR.count) % 1
+      dummy.position.lerpVectors(from, to, t)
+      dummy.position.y = from.y + (to.y - from.y) * t * t
+      dummy.scale.set(size, size * 2.5, size)
+      dummy.updateMatrix()
+      mesh.setMatrixAt(i, dummy.matrix)
+    }
+    mesh.instanceMatrix.needsUpdate = true
+    invalidate()
+  })
+
+  return <primitive object={mesh} />
+}
+
+function createSteamTexture() {
+  const c = document.createElement('canvas')
+  c.width = c.height = 64
+  const ctx = c.getContext('2d')
+  const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32)
+  g.addColorStop(0, 'rgba(255,255,255,1)')
+  g.addColorStop(1, 'rgba(255,255,255,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, 64, 64)
+  return new THREE.CanvasTexture(c)
+}
+
+function SteamFx() {
+  const invalidate = useThree((s) => s.invalidate)
+  const time = useRef(0)
+  const from = useMemo(() => new THREE.Vector3(), [])
+  const [wand, cup] = useMemo(() => {
+    const map = createSteamTexture()
+    const make = () => {
+      const group = new THREE.Group()
+      for (let i = 0; i < STEAM.puffs; i++) {
+        const sprite = new THREE.Sprite(
+          new THREE.SpriteMaterial({ map, transparent: true, depthWrite: false })
+        )
+        sprite.raycast = NO_RAYCAST
+        group.add(sprite)
+      }
+      group.visible = false
+      return group
+    }
+    return [make(), make()]
+  }, [])
+
+  // dir: -1 = uap turun dari pipa, 1 = uap naik dari susu
+  const animate = (group, origin, r, dir) => {
+    group.children.forEach((sprite, i) => {
+      const t = (time.current * STEAM.speed + i / STEAM.puffs) % 1
+      const spread = r * 0.5 * t
+      sprite.position.set(
+        origin.x + Math.sin(i * 12.9) * spread,
+        origin.y + dir * r * STEAM.length * t,
+        origin.z + Math.cos(i * 7.3) * spread
+      )
+      sprite.scale.setScalar(r * STEAM.size * (0.4 + t))
+      sprite.material.opacity = STEAM.opacity * Math.sin(t * Math.PI)
+    })
+  }
+
+  useFrame((_, delta) => {
+    const L = MILK_REF.liquid
+    wand.visible = STEAM.on && !STEAM.holding && !!PIPE_REF.tip && !!L
+    cup.visible = STEAM.heat >= STEAM.duration && MILK_CUP.level > 0 && !!L
+    if (!wand.visible && !cup.visible) return
+    time.current += Math.min(delta, 0.05)
+
+    const r = L.userData.radius
+    if (wand.visible) animate(wand, PIPE_REF.tip, r, -1)
+    if (cup.visible) animate(cup, L.localToWorld(from.set(0, 0.5, 0)), r, 1)
+    invalidate()
+  })
+
+  return (
+    <>
+      <primitive object={wand} />
+      <primitive object={cup} />
+    </>
+  )
 }
 
 function JarPickable(props) {
@@ -3112,6 +3705,42 @@ function Machine() {
 function MachinePipe() {
   const { scene } = useGLTF(MACHINE_PIPE_URL)
   useObstacle('machine1', [scene]) // pipa uap ikut menghalangi
+
+  useEffect(() => {
+    scene.updateWorldMatrix(true, true)
+    const box = new THREE.Box3().setFromObject(scene)
+    const size = box.getSize(new THREE.Vector3())
+    const low = new THREE.Box3()  // ujung pipa
+    const mid = new THREE.Box3()  // irisan pipa sedikit di atas ujung
+    const midY = box.min.y + size.y * 0.2
+    const tri = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()]
+    const hit = new THREE.Vector3()
+
+    scene.traverse((o) => {
+      if (!o.isMesh) return
+      const pos = o.geometry.attributes.position
+      const index = o.geometry.index
+      const total = index ? index.count : pos.count
+      for (let i = 0; i < total; i += 3) {
+        tri.forEach((v, k) => {
+          v.fromBufferAttribute(pos, index ? index.getX(i + k) : i + k).applyMatrix4(o.matrixWorld)
+          if (v.y < box.min.y + size.y * 0.03) low.expandByPoint(v)
+        })
+        for (let k = 0; k < 3; k++) {
+          const a = tri[k]
+          const b = tri[(k + 1) % 3]
+          if ((a.y - midY) * (b.y - midY) < 0) {
+            mid.expandByPoint(hit.lerpVectors(a, b, (midY - a.y) / (b.y - a.y)))
+          }
+        }
+      }
+    })
+
+    PIPE_REF.tip = low.getCenter(new THREE.Vector3())
+    PIPE_REF.dir = mid.getCenter(new THREE.Vector3()).sub(PIPE_REF.tip).normalize() // arah pipa ke atas
+    PIPE_REF.box = box.expandByScalar(size.x * 0.3) // area klik sedikit dilonggarkan
+  }, [scene])
+
   return <primitive object={scene} />
 }
 
@@ -3491,6 +4120,8 @@ export default function Hero() {
     if (!isMove) {
       GRIND.on = false // TAMBAH
       BREW.on = false
+      STEAM.on = false
+      STEAM.holding = false
       setUI({ menu: null, focus: null, bean: false })
     }
   }, [isMove])
@@ -3536,12 +4167,12 @@ export default function Hero() {
               <Mug2 itemId="mug2" mode={mode} resetKey={resetKey} />
               <Scales itemId="scales" mode={mode} resetKey={resetKey} />
               <Filter itemId="filter" mode={mode} resetKey={resetKey} />
-              <MilkCup mode={mode} resetKey={resetKey} />
+              <MilkCup itemId="milkcup" mode={mode} resetKey={resetKey} />
               <Distribution itemId="distribution" mode={mode} resetKey={resetKey} />
               <MiniTable />
               <Weiss itemId="weiss" mode={mode} resetKey={resetKey} />
 
-              <Milk mode={mode} resetKey={resetKey} />
+              <Milk itemId="milk" mode={mode} resetKey={resetKey} />
 
               <TampPickable itemId="tamp" mode={mode} resetKey={resetKey} />
 
@@ -3572,6 +4203,8 @@ export default function Hero() {
             <CameraRig targetRef={focusRef} mode={mode} />
             <GrindFx /> 
             <BrewFx />
+            <MilkFx />
+            <SteamFx />
             <MenuAnchor />
             <InspectDim />
             <Environment preset="apartment" environmentIntensity={0.65} />
@@ -3682,6 +4315,7 @@ export default function Hero() {
         onClick={() => {
           CUP.level = 0
           CUP.coffee = 0
+          CUP.milk = 0
           refresh()
         }}
         className="whitespace-nowrap rounded-full bg-neutral-900/85 px-7 py-3 text-sm font-medium text-white backdrop-blur"
