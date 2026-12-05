@@ -581,7 +581,9 @@ const ART = {
   seconds: 12,     // total waktu tuang foam
   flow: 0.08,      // kecepatan bulatan foam membesar
   start: 0.08,     // ukuran awal bulatan (1 = radius mug)
-  newDist: 0.16,   // geser sejauh ini = lapisan baru
+  newDist: 0.08,   // sebelumnya 0.16, supaya lingkaran saling menimpa
+  group: null,     // satu kali tahan = satu grup
+  nextGroup: 0,
   pullSpeed: 1.2,  // gerakan lebih cepat dari ini = tarikan
   pullWidth: 0.16, // lebar area yang ikut tertarik
   pullPower: 0.65, // kekuatan tarikan
@@ -621,20 +623,31 @@ function drawArt(disc) {
   ctx.clearRect(0, 0, size, size)
   ctx.fillStyle = ART.color
   ctx.strokeStyle = LATTE.color
-  ctx.lineWidth = size * 0.03
+  ctx.lineWidth = size * 0.05 // yang terlihat hanya separuhnya
+
+  const groups = new Map()
   ART.blobs.forEach((b) => {
-    ctx.beginPath()
-    b.pts.forEach(([x, z]) => ctx.lineTo(((x + 1) / 2) * size, ((z + 1) / 2) * size))
-    ctx.closePath()
-    ctx.fill()
-    ctx.stroke()
+    if (!groups.has(b.group)) groups.set(b.group, [])
+    groups.get(b.group).push(b)
+  })
+
+  groups.forEach((list) => {
+    const paths = list.map((b) => {
+      const path = new Path2D()
+      b.pts.forEach(([x, z]) => path.lineTo(((x + 1) / 2) * size, ((z + 1) / 2) * size))
+      path.closePath()
+      return path
+    })
+    // garis dulu, lalu isi menutupi garis di bagian dalam
+    paths.forEach((p) => ctx.stroke(p))
+    paths.forEach((p) => ctx.fill(p))
   })
   texture.needsUpdate = true
 }
 
-// foam baru di (x, z) mendorong semua foam lama
-function spreadFoam(x, z, area) {
-  ART.blobs.forEach((b) =>
+function spreadFoam(x, z, area, own) {
+  ART.blobs.forEach((b) => {
+    if (b.group === ART.group && b !== own) return // satu tahanan tidak saling mendorong
     b.pts.forEach((p) => {
       const dx = p[0] - x
       const dz = p[1] - z
@@ -642,7 +655,7 @@ function spreadFoam(x, z, area) {
       p[0] = x + dx * k
       p[1] = z + dz * k
     })
-  )
+  })
 }
 
 // tarikan cepat menyeret foam yang dilewati
@@ -688,6 +701,7 @@ function pourFoam(x, z, d, flowing) {
     pullFoam(a, x, z)
     ART.current = null
   } else if (flowing) {
+    if (ART.group === null) ART.group = ART.nextGroup++
     const c = ART.current
     if (!c || Math.hypot(x - c.x, z - c.z) > ART.newDist) {
       spreadFoam(x, z, ART.start ** 2)
@@ -695,10 +709,11 @@ function pourFoam(x, z, d, flowing) {
         const t = (i / 72) * Math.PI * 2
         return [x + Math.cos(t) * ART.start, z + Math.sin(t) * ART.start]
       })
-      ART.current = { x, z }
-      ART.blobs.push({ pts })
+      const blob = { pts, group: ART.group }
+      ART.current = { x, z, blob }
+      ART.blobs.push(blob)
     } else {
-      spreadFoam(c.x, c.z, d * ART.flow)
+      spreadFoam(c.x, c.z, d * ART.flow, c.blob)
     }
   }
   ART.last = { x, z }
@@ -2435,6 +2450,7 @@ function PickableCore({ itemId, canPour, scenes, lidScenes, vacumScene, buttonSc
       ART.current = null
       ART.wait = false
       ART.ready = false
+      ART.group = null
     }
     if (latte) {
       const surf = BREW_REF.cup
