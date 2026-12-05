@@ -621,7 +621,7 @@ function drawArt(disc) {
   ctx.clearRect(0, 0, size, size)
   ctx.fillStyle = ART.color
   ctx.strokeStyle = LATTE.color
-  ctx.lineWidth = size * 0.012
+  ctx.lineWidth = size * 0.03
   ART.blobs.forEach((b) => {
     ctx.beginPath()
     b.pts.forEach(([x, z]) => ctx.lineTo(((x + 1) / 2) * size, ((z + 1) / 2) * size))
